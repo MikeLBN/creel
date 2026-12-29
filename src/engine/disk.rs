@@ -366,6 +366,10 @@ fn whole(s: &Source) -> Result<Option<(&'static str, R)>> {
         ("VMDK", vmdk_sparse(s)?)
     } else if text_of(&head).is_some() {
         ("VMDK", vmdk_text(s, text_of(&s.head(1 << 20)?).unwrap_or_default())?)
+    } else if head.is(0, b"\x3A\xFF\x26\xED") {
+        ("Android image", firmware::android(s)?)
+    } else if head.is(0, b"sprs") {
+        ("DMG", firmware::sparseimage(s)?)
     } else if tail.is(0, b"koly") {
         ("DMG", dmg::reader(s, &tail)?)
     } else if tail.is(0, b"conectix") {
@@ -457,6 +461,10 @@ pub fn filesystem(s: &Source) -> Result<Option<Volume>> {
             volumes::ext(s)?
         } else if h.is(1024, b"H+") || h.is(1024, b"HX") {
             hfs::open(s)?
+        } else if h.is(32, b"NXSB") {
+            apfs::open(s)?
+        } else if h.is(0, b"\x45\x3D\xCD\x28") {
+            firmware::cramfs(s)?
         } else if h.is(0, b"hsqs") {
             squash::open(s)?
         } else if h.is(510, b"\x55\xAA") && fat::looks_like(&h) {
@@ -471,13 +479,7 @@ pub fn filesystem(s: &Source) -> Result<Option<Volume>> {
 
 fn known_blank(s: &Source) -> Option<&'static str> {
     let h = s.head(1024).ok()?;
-    if h.is(32, b"NXSB") {
-        Some("APFS")
-    } else if h.is(3, b"-FVE-FS-") {
-        Some("BitLocker")
-    } else {
-        None
-    }
+    h.is(3, b"-FVE-FS-").then_some("BitLocker")
 }
 
 /// A partition we can't look into, handed out as it is.

@@ -99,15 +99,20 @@ fn arrive(app: &'static App, l: Loaded, parent: Loc, new_tab: bool) {
 }
 
 /// Opens an archive that lies in another one, in memory.
-pub fn open_nested(app: &'static App, a: &Rc<Opened>, row: &Row, new_tab: bool) {
+/// With `or_lend`, a file that turns out to be no archive opens in its program.
+pub fn open_nested(app: &'static App, a: &Rc<Opened>, row: &Row, new_tab: bool, or_lend: bool) {
     const MAX: usize = 1 << 30;
     let Some(entry) = a.tree.nodes[row.node].entry else { return };
     if row.size.is_some_and(|s| s > MAX as u64) {
+        if or_lend {
+            return open_lent(app, a, row);
+        }
         return problem(app.h, "This archive is too big to open from inside another one", "Extract it first, then open it.");
     }
     let shared = a.archive.clone();
     let name = row.name.clone();
     let parent = app.loc();
+    let (from, lend) = (a.clone(), row.clone());
     job::run(
         app,
         &format!("Opening {name}"),
@@ -122,6 +127,7 @@ pub fn open_nested(app: &'static App, a: &Rc<Opened>, row: &Row, new_tab: bool) 
         },
         move |app, r| match r {
             Some(Ok(l)) => arrive(app, l, parent, new_tab),
+            Some(Err(Error::NotArchive)) if or_lend => open_lent(app, &from, &lend),
             r => failed(app, "That didn't open", r.map(|r| r.map(|_| ()))),
         },
     );

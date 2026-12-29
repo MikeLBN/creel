@@ -17,6 +17,7 @@ pub enum Codec {
     Lz4,
     Brotli,
     Compress,
+    Pbzx,
 }
 
 impl Codec {
@@ -32,6 +33,7 @@ impl Codec {
             Codec::Lz4 => "LZ4",
             Codec::Brotli => "Brotli",
             Codec::Compress => "Compress",
+            Codec::Pbzx => "pbzx",
         }
     }
 
@@ -50,6 +52,7 @@ impl Codec {
             Codec::Brotli => Box::new(brotli::Decompressor::new(r, 64 * 1024)),
             Codec::Zstd => Box::new(Zstd { state: ZState::Between(r) }),
             Codec::Compress => Box::new(Lzw::new(r)?),
+            Codec::Pbzx => Box::new(xar::Pbzx::new(r)?),
         })
     }
 }
@@ -293,7 +296,7 @@ pub fn open(source: &Source, codec: Codec, ctx: &Ctx) -> Result<Box<dyn Archive>
     if tarball::looks_like_tar(&head) {
         return tarball::open(source, codec, ctx);
     }
-    if head.starts_with(b"070701") || head.starts_with(b"070702") || head.starts_with(b"070707") {
+    if simple::looks_like_cpio(&head) {
         return simple::open_cpio(source, codec, 0, ctx, &format!("CPIO in {}", codec.name()));
     }
 

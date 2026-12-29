@@ -103,7 +103,7 @@ fn fastest(d: &[u8], size: usize) -> Result<Vec<u8>> {
         at += 1;
         b
     };
-    let mut number = |from: u32, to: u32, bit: &mut dyn FnMut() -> usize| {
+    let number = |from: u32, to: u32, bit: &mut dyn FnMut() -> usize| {
         let (mut w, mut add) = (from, 0);
         while w < to && bit() == 1 {
             add += 1 << w;

@@ -38,9 +38,69 @@ fn unpack(method: usize, d: &[u8], most: usize) -> Result<Vec<u8>> {
             let r = ruzstd::decoding::StreamingDecoder::new(d).map_err(|e| Error::Corrupt(e.to_string()))?;
             r.take(most as u64).read_to_end(&mut v)?;
         }
-        _ => return Err(Error::Unsupported("the LZO compression method".into())),
+        _ => return lzo(d, most),
     }
     Ok(v)
+}
+
+/// LZO1X, as in the Linux kernel.
+fn lzo(d: &[u8], most: usize) -> Result<Vec<u8>> {
+    let mut v: Vec<u8> = Vec::with_capacity(most.min(1 << 20));
+    let mut i = 0;
+    // How many bytes were copied as they are just before: 1 to 3, or 4 for more.
+    let mut before = 0;
+    let long = |i: &mut usize, base: usize| {
+        let mut n = base;
+        while d.is(*i, &[0]) {
+            n += 255;
+            *i += 1;
+        }
+        *i += 1;
+        n + d.u8(*i - 1)
+    };
+    if d.u8(0) > 17 {
+        let n = d.u8(0) - 17;
+        v.extend_from_slice(d.cut(1, n));
+        i = 1 + n;
+        before = n.min(4);
+    }
+    while i < d.len() && v.len() <= most {
+        let t = d.u8(i);
+        i += 1;
+        let (n, back, tail);
+        if t < 16 && before == 0 {
+            let n = 3 + if t == 0 { long(&mut i, 15) } else { t };
+            v.extend_from_slice(d.cut(i, n));
+            i += n;
+            before = 4;
+            continue;
+        } else if t < 16 {
+            let far = (t >> 2) + (d.u8(i) << 2) + 1;
+            (n, back, tail) = if before == 4 { (3, far + 2048, t & 3) } else { (2, far, t & 3) };
+            i += 1;
+        } else if t >= 64 {
+            (n, back, tail) = ((t >> 5) + 1, (t >> 2 & 7) + (d.u8(i) << 3) + 1, t & 3);
+            i += 1;
+        } else {
+            let mask = if t >= 32 { 31 } else { 7 };
+            n = 2 + if t & mask == 0 { long(&mut i, mask) } else { t & mask };
+            let w = d.le16(i);
+            i += 2;
+            let far = if t >= 32 { 1 } else { ((t & 8) << 11) + 16384 };
+            if far == 16384 && w >> 2 == 0 {
+                break;
+            }
+            (back, tail) = ((w >> 2) + far, w & 3);
+        }
+        for _ in 0..n {
+            let Some(&b) = v.len().checked_sub(back).and_then(|p| v.get(p)) else { return bad("a piece is unreadable") };
+            v.push(b);
+        }
+        v.extend_from_slice(d.cut(i, tail));
+        i += tail;
+        before = tail;
+    }
+    if v.len() > most { bad("a piece has the wrong size") } else { Ok(v) }
 }
 
 /// The tables are kept in packed blocks of 8 KB. A place in them is the block

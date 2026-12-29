@@ -3,6 +3,7 @@
 
 use super::single::{Codec, finish};
 use super::source::Offset;
+use super::tree::Num;
 use super::*;
 use std::io::{Read, Seek, SeekFrom};
 
@@ -78,6 +79,16 @@ fn skip(r: &mut dyn Read, n: u64) -> Result<()> {
     if got < n { Err(Error::Corrupt("the archive is cut off".into())) } else { Ok(()) }
 }
 
+/// Any of its forms: two in hexadecimal, one in octal, two as plain numbers.
+pub fn looks_like_cpio(h: &[u8]) -> bool {
+    [b"070701", b"070702", b"070707"].iter().any(|m| h.starts_with(*m)) || binary(h).is_some_and(|big| h.num(20, 2, big) > 1 && matches!(h.num(6, 2, big) >> 12, 1 | 2 | 4 | 6 | 8 | 10 | 12) && h.get(25 + h.num(20, 2, big) as usize) == Some(&0))
+}
+
+/// Whether this is a plain header, and if its numbers start with the big end.
+fn binary(h: &[u8]) -> Option<bool> {
+    if h.starts_with(&[0x71, 0xC7]) { Some(true) } else { h.starts_with(&[0xC7, 0x71]).then_some(false) }
+}
+
 pub fn open_cpio(source: &Source, codec: Codec, base: u64, ctx: &Ctx, format: &str) -> Result<Box<dyn Archive>> {
     let mut r = codec.decode(Box::new(Offset::new(source.raw()?, base)?))?;
     let (mut entries, mut at) = (vec![], vec![]);
@@ -88,10 +99,11 @@ pub fn open_cpio(source: &Source, codec: Codec, base: u64, ctx: &Ctx, format: &s
         let mut magic = [0u8; 6];
         r.read_exact(&mut magic)?;
         let new = &magic == b"070701" || &magic == b"070702";
-        if !new && &magic != b"070707" {
+        let plain = binary(&magic);
+        if !new && plain.is_none() && &magic != b"070707" {
             return Err(Error::Corrupt("a file header is unreadable".into()));
         }
-        let mut h = vec![0u8; if new { 104 } else { 70 }];
+        let mut h = vec![0u8; if new { 104 } else if plain.is_some() { 20 } else { 70 }];
         r.read_exact(&mut h)?;
         let num = |a: usize, n: usize| {
             let s = std::str::from_utf8(&h[a..a + n]).unwrap_or("x");
@@ -99,6 +111,9 @@ pub fn open_cpio(source: &Source, codec: Codec, base: u64, ctx: &Ctx, format: &s
         };
         let (mode, time, size, name_len) = if new {
             (num(8, 8)?, num(40, 8)?, num(48, 8)?, num(88, 8)?)
+        } else if let Some(big) = plain {
+            let n = |a| h.num(a, 2, big);
+            (n(0), n(10) << 16 | n(12), n(16) << 16 | n(18), n(14))
         } else {
             (num(12, 6)?, num(42, 11)?, num(59, 11)?, num(53, 6)?)
         };
@@ -108,7 +123,7 @@ pub fn open_cpio(source: &Source, codec: Codec, base: u64, ctx: &Ctx, format: &s
         let mut name = vec![0u8; name_len as usize];
         r.read_exact(&mut name)?;
         pos += 6 + h.len() as u64 + name_len;
-        let pad = |p: u64| if new { (4 - p % 4) % 4 } else { 0 };
+        let pad = |p: u64| if new { (4 - p % 4) % 4 } else if plain.is_some() { p % 2 } else { 0 };
         skip(&mut r, pad(pos))?;
         pos += pad(pos);
         let name = tarball::text(&name);

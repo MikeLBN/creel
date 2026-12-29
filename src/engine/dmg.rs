@@ -22,7 +22,7 @@ struct Dmg {
     open: Option<(usize, Vec<u8>)>,
 }
 
-fn base64(s: &str) -> Vec<u8> {
+pub fn base64(s: &str) -> Vec<u8> {
     let (mut v, mut acc, mut n) = (vec![], 0u32, 0);
     for c in s.bytes() {
         let d = match c {

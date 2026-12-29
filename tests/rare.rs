@@ -90,6 +90,18 @@ fn opens_the_rare_formats() {
                 assert_eq!(got["Test/numbers.csv"], all["numbers.csv"]);
                 assert_eq!(got["Test/deep folder/program.exe"], all["deep/program.exe"]);
             }
+            "mac.dmg" => {
+                let csv = &all["numbers.csv"];
+                for (n, len) in [("inline", 4000), ("fork", csv.len()), ("lzvn", 3000), ("lzvn2", 3000), ("lzfse", csv.len())] {
+                    assert_eq!(got[&format!("{n}.csv")], csv[..len], "{n}");
+                }
+            }
+            "apfs.raw" => {
+                assert_eq!(got["a_directory/another_file"], b"This is another file.\n");
+                assert_eq!(got["a_directory/a_file"].len(), 53);
+                assert_eq!(got["a_link"], got["a_directory/another_file"]);
+            }
+            "program.hex" => assert_eq!(got["08000000.bin"], all["deep/program.exe"]),
             // Apple writes accents as letters of their own.
             n if n.starts_with("ns-") || n == "hfs.dmg" => {
                 has("", &files.iter().filter(|f| f.0.is_ascii()).map(|(k, v)| (k.clone(), v.clone())).collect());
@@ -100,11 +112,42 @@ fn opens_the_rare_formats() {
             }
             // ARJ keeps no empty folders.
             n if n.ends_with(".arj") => has("", &files),
+            "android.img" => has("", &all),
             _ => assert!(got == all, "{name}: {:?}", got.keys()),
         }
         kinds += 1;
     }
     assert!(kinds > 25);
+}
+
+/// From a DMG through the packages in it down to the last file.
+#[test]
+fn opens_mac_packages_all_the_way() {
+    let ctx = Ctx::default();
+    let step = |s: &Source, format: &str, path: &str| {
+        let mut a = open(s, None, &ctx).unwrap();
+        assert_eq!(a.info().format, format);
+        let want: Vec<bool> = a.entries().iter().map(|e| e.path == path).collect();
+        Source::memory(path.rsplit('/').next().unwrap(), preview::read_small(&mut *a, &want, 1 << 24, &ctx).unwrap())
+    };
+    let root = samples();
+    let pkg = step(&Source::file(&root.join("open/mac.dmg")).unwrap(), "DMG, HFS+", "Fonts.pkg");
+    for (part, format) in [("Fonts.pkg", "CPIO in GZIP"), ("More.pkg", "CPIO in pbzx")] {
+        let payload = step(&pkg, "XAR", &format!("{part}/Payload"));
+        for (name, same) in [("numbers.csv", "numbers.csv"), ("noise.bin", "deep/er/noise.bin"), ("program.exe", "deep/program.exe")] {
+            let f = step(&payload, format, &format!("Library/Fonts/{name}"));
+            assert_eq!(f.head(1 << 24).unwrap(), fs::read(root.join("s").join(same)).unwrap(), "{part}: {name}");
+        }
+    }
+    let p = root.join("inner.pkg");
+    fs::write(&p, pkg.head(1 << 24).unwrap()).unwrap();
+    let out = root.join("out-inner");
+    fs::create_dir_all(&out).unwrap();
+    assert!(unpack(&p, &out).unwrap().problems.is_empty());
+    let (got, all) = (tree(&out), tree(&root.join("s")));
+    assert_eq!(got["Resources/numbers.csv"], all["numbers.csv"]);
+    assert_eq!(got["Resources/program.exe"], all["deep/program.exe"]);
+    assert_eq!(got["Resources/link"], all["readme.txt"]);
 }
 
 #[test]

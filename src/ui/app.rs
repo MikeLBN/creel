@@ -812,7 +812,9 @@ impl App {
                 if row.is_dir() {
                     to(Loc { archive: loc.archive.clone(), path: a.tree.path(row.node) });
                 } else if inside || creel_engine::opens_as_archive(&row.name) {
-                    actions::open_nested(self, a, row, new_tab);
+                    actions::open_nested(self, a, row, new_tab, false);
+                } else if creel_engine::may_be_archive(&row.name) {
+                    actions::open_nested(self, a, row, new_tab, true);
                 } else {
                     actions::open_lent(self, a, row);
                 }
@@ -821,7 +823,7 @@ impl App {
                 let p = Path::new(&loc.path).join(&row.name);
                 if row.is_dir() {
                     to(Loc::disk(&p));
-                } else if inside || creel_engine::opens_as_archive(&row.name) {
+                } else if inside || creel_engine::opens_as_archive(&row.name) || creel_engine::may_be_archive(&row.name) {
                     actions::open_archive(self, &p, new_tab, !inside);
                 } else if !shell::launch(self.h, &p.to_string_lossy(), PCWSTR::null(), p.parent()) {
                     problem(self.h, "Windows couldn't open the file", &p.to_string_lossy());

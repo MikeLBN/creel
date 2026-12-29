@@ -1,5 +1,6 @@
 //! HFS+ and HFSX, the file system in most DMG files.
 
+use super::apple;
 use super::tree::*;
 use super::*;
 use std::collections::{HashMap, HashSet};
@@ -15,7 +16,7 @@ struct Fork {
 struct Hfs {
     r: source::Reader,
     block: u64,
-    at: Vec<Option<(Fork, bool)>>,
+    at: Vec<Option<(Fork, Option<Vec<u8>>)>>,
 }
 
 fn extents(b: &[u8]) -> Extents {
@@ -96,23 +97,30 @@ pub fn open(s: &Source) -> Result<Volume> {
         return bad("the block size is wrong");
     }
     let mut more: HashMap<u32, Vec<(u64, Extents)>> = HashMap::new();
+    let mut more_rsrc = more.clone();
     records(&mut r, block, &fork(h.cut(192, 80)), &mut |k, d| {
-        // Only the data itself, not the resource fork.
-        if k.u8(2) == 0 {
-            more.entry(k.be32(4) as u32).or_default().push((k.be32(8), extents(d.cut(0, 64))));
-        }
+        let m = if k.u8(2) == 0 { &mut more } else { &mut more_rsrc };
+        m.entry(k.be32(4) as u32).or_default().push((k.be32(8), extents(d.cut(0, 64))));
     })?;
-    let whole = |id: u32, mut f: Fork| {
-        if let Some(m) = more.get(&id) {
+    let whole = |id: u32, mut f: Fork, rsrc: bool| {
+        if let Some(m) = if rsrc { &more_rsrc } else { &more }.get(&id) {
             let mut m: Vec<_> = m.iter().collect();
             m.sort_by_key(|e| e.0);
             f.pieces.extend(m.into_iter().flat_map(|e| e.1.iter().copied()));
         }
         f
     };
+    // How the files that macOS compressed are packed.
+    let mut packed: HashMap<u32, Vec<u8>> = HashMap::new();
+    let attrs = whole(8, fork(h.cut(352, 80)), false);
+    records(&mut r, block, &attrs, &mut |k, d| {
+        if d.be32(0) == 0x10 && utf16(k.cut(14, k.be16(12) * 2), true) == "com.apple.decmpfs" {
+            packed.insert(k.be32(4) as u32, d.cut(16, d.be32(12) as usize).to_vec());
+        }
+    })?;
     let mut items: Vec<Item> = vec![];
     let mut label = String::new();
-    records(&mut r, block, &whole(4, fork(h.cut(272, 80))), &mut |k, d| {
+    records(&mut r, block, &whole(4, fork(h.cut(272, 80)), false), &mut |k, d| {
         let kind = d.be16(0);
         if !(1..=2).contains(&kind) || items.len() > ENTRIES {
             return;
@@ -134,7 +142,7 @@ pub fn open(s: &Source) -> Result<Volume> {
             link: file && d.be16(42) & 0xF000 == 0xA000,
             hard: if file && d.is(48, b"hlnkhfs+") { d.be32(44) as u32 } else { 0 },
             squeezed: file && d.u8(41) & 0x20 != 0,
-            fork: if file { fork(d.cut(88, 80)) } else { Fork::default() },
+            fork: if file { fork(d.cut(if d.u8(41) & 0x20 != 0 { 168 } else { 88 }, 80)) } else { Fork::default() },
         });
     })?;
     let mut kids: HashMap<u32, Vec<usize>> = HashMap::new();
@@ -166,7 +174,8 @@ pub fn open(s: &Source) -> Result<Volume> {
             if e.dir {
                 stack.push((e.id, format!("{path}/")));
             }
-            let f = whole(e.id, e.fork.clone());
+            let f = whole(e.id, e.fork.clone(), e.squeezed);
+            let squeezed = if e.squeezed { packed.get(&e.id).cloned() } else { None };
             let link = if e.link && f.size < 65536 {
                 let mut t = vec![];
                 give(&mut r, block, &f, &mut |d| {
@@ -180,13 +189,13 @@ pub fn open(s: &Source) -> Result<Volume> {
             entries.push(Entry {
                 path,
                 dir: e.dir,
-                size: if e.squeezed { None } else { Some(if link.is_some() { 0 } else { f.size }) },
+                size: if e.squeezed { squeezed.as_deref().and_then(apple::size) } else { Some(if link.is_some() { 0 } else { f.size }) },
                 mtime: e.mtime,
                 method: if e.squeezed { "Compressed by macOS".into() } else { "Store".into() },
                 link,
                 ..Default::default()
             });
-            at.push((!e.dir).then_some((f, e.squeezed)));
+            at.push((!e.dir).then_some((f, squeezed.or(e.squeezed.then(Vec::new)))));
         }
     }
     let mut v = Volume::new("HFS+", entries, Hfs { r, block, at });
@@ -198,7 +207,10 @@ impl Files for Hfs {
     fn file(&mut self, i: usize, out: Out) -> Result<()> {
         match &self.at[i] {
             None => Ok(()),
-            Some((_, true)) => Err(Error::Unsupported("files compressed by macOS".into())),
+            Some((f, Some(h))) => {
+                let pieces: apple::Pieces = f.pieces.iter().map(|&(at, n)| (at * self.block, n * self.block)).collect();
+                apple::unsqueeze(h, &mut |at, n| apple::range(&mut self.r, &pieces, at, n), out)
+            }
             Some((f, _)) => give(&mut self.r, self.block, f, out),
         }
     }

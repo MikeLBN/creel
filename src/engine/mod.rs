@@ -10,12 +10,15 @@ pub mod preview;
 pub mod source;
 pub mod update;
 
+mod apfs;
+mod apple;
 mod arj;
 mod cabinet;
 mod chm;
 mod disk;
 mod dmg;
 mod fat;
+mod firmware;
 mod hfs;
 mod installer;
 mod iso;
@@ -31,6 +34,7 @@ mod tree;
 mod udf;
 mod volumes;
 mod wim;
+mod xar;
 mod zipper;
 
 use std::fmt;
@@ -268,7 +272,8 @@ pub const FORMATS: &[(&str, &[&str])] = &[
     ("ISO", &["iso", "udf"]),
     ("WIM", &["wim", "swm"]),
     ("MSI", &["msi", "msm"]),
-    ("DMG", &["dmg"]),
+    ("XAR", &["pkg", "mpkg", "xar", "xip"]),
+    ("DMG", &["dmg", "sparseimage"]),
     ("VHD", &["vhd"]),
     ("VHDX", &["vhdx"]),
     ("VMDK", &["vmdk"]),
@@ -276,23 +281,30 @@ pub const FORMATS: &[(&str, &[&str])] = &[
     ("QCOW2", &["qcow2", "qcow"]),
     ("Disk image", &["img", "ima"]),
     ("SquashFS", &["squashfs", "sfs", "snap"]),
+    ("CramFS", &["cramfs"]),
     ("CHM", &["chm"]),
     ("LZH", &["lzh", "lha"]),
     ("ARJ", &["arj"]),
     ("CPIO", &["cpio"]),
     ("AR", &["a", "ar", "deb", "lib"]),
     ("RPM", &["rpm"]),
+    ("Intel HEX", &["ihex", "hex"]),
 ];
 
 /// Whether double-clicking a file with this name should look inside it.
 /// Office files and the like are ZIP archives too, but open in their own app.
 pub fn opens_as_archive(name: &str) -> bool {
-    const APPS: &[&str] = &["docx", "xlsx", "pptx", "odt", "ods", "odp", "epub", "a", "lib", "gem", "rmskin", "msix", "appx", "vsix", "chm", "msi", "msm"];
+    const APPS: &[&str] = &["docx", "xlsx", "pptx", "odt", "ods", "odp", "epub", "a", "lib", "gem", "rmskin", "msix", "appx", "vsix", "chm", "msi", "msm", "hex"];
     let ext = extension(name);
     if ext.len() == 3 && ext.bytes().all(|b| b.is_ascii_digit()) {
         return ext == "001";
     }
     !APPS.contains(&ext.as_str()) && FORMATS.iter().any(|(_, e)| e.contains(&ext.as_str()))
+}
+
+/// Whether only the content can tell: files in Mac packages have no ending.
+pub fn may_be_archive(name: &str) -> bool {
+    extension(name).is_empty()
 }
 
 pub fn extension(name: &str) -> String {
@@ -345,7 +357,13 @@ pub fn open(source: &Source, password: Option<&str>, ctx: &Ctx) -> Result<Box<dy
     if at(0, b"!<arch>\n") {
         return simple::open_ar(source);
     }
-    if at(0, b"070701") || at(0, b"070702") || at(0, b"070707") {
+    if at(0, b"pbzx") {
+        return single::open(source, single::Codec::Pbzx, ctx);
+    }
+    if at(0, b"xar!") {
+        return tree::guard(|| xar::open(source)).map(|v| v.archive());
+    }
+    if simple::looks_like_cpio(&head) {
         return simple::open_cpio(source, single::Codec::Store, 0, ctx, "CPIO");
     }
     if at(0, b"\xED\xAB\xEE\xDB") {
@@ -385,6 +403,11 @@ pub fn open(source: &Source, password: Option<&str>, ctx: &Ctx) -> Result<Box<dy
     match ext.as_str() {
         "lzma" | "tlz" => return single::open(source, single::Codec::Lzma, ctx),
         "br" => return single::open(source, single::Codec::Brotli, ctx),
+        _ if at(0, b":") => {
+            if let Ok(v) = tree::guard(|| firmware::ihex(source)) {
+                return Ok(v.archive());
+            }
+        }
         _ => {}
     }
     if let Some(a) = tree::guard(|| disk::open(source))? {

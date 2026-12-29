@@ -26,14 +26,15 @@ Settings are kept in `Creel.ini` next to the program. The registry is only touch
 |---|---|
 | Opens, makes and changes | 7z, ZIP, TAR |
 | Opens and makes | TAR.GZ, TAR.BZ2, TAR.XZ |
-| Opens | RAR (old and new, with passwords, in parts), GZ, BZ2, XZ, Zstandard, LZMA, LZIP, LZ4, Brotli, Z, CAB, LZH, ARJ, CPIO, AR, DEB, RPM |
-| Discs and disk images | ISO, UDF, DMG, IMG, VHD, VHDX, VMDK, VDI, QCOW2 |
-| File systems on them | NTFS, FAT, exFAT, ext2/3/4, HFS+, SquashFS |
+| Opens | RAR (old and new, with passwords, in parts), GZ, BZ2, XZ, Zstandard, LZMA, LZIP, LZ4, Brotli, Z, CAB, LZH, ARJ, CPIO, AR, DEB, RPM, Intel HEX |
+| Mac packages | PKG, XIP and XAR, down to the files in their Payload |
+| Discs and disk images | ISO, UDF, DMG, sparse images of macOS and Android, IMG, VHD, VHDX, VMDK, VDI, QCOW2 |
+| File systems on them | NTFS, FAT, exFAT, ext2/3/4, HFS+, APFS, SquashFS, CramFS |
 | Windows files | WIM, CHM, MSI installers, NSIS installers |
 
-Installers run on a double-click as usual. To open one instead, right-click it and pick "Look inside as an archive".
+Installers run on a double-click as usual. To open one instead, right-click it and pick "Look inside as an archive". Archives in archives open on a double-click too, and files without an ending are opened by what is in them.
 
-Not supported: APFS disks and encrypted disk images (their partitions are shown as one file), ESD and other WIM files packed with LZMS, disks that only hold the changes to another disk, files compressed by NTFS or macOS, SquashFS with LZO, NSIS installers with BZIP2, and Inno Setup installers.
+Not supported: encrypted disks and disk images, ESD and other WIM files packed with LZMS, disks that only hold the changes to another disk, files compressed by NTFS, classic HFS, LVM, UEFI firmware, the sections inside programs, NSIS installers with BZIP2, and Inno Setup installers. WIM files can't be made.
 
 ## Untrusted archives
 
@@ -63,7 +64,7 @@ This software was made by Claude (an AI), directed by MikeLBN. It is provided as
 | [msi](https://crates.io/crates/msi) | MSI | MIT |
 | [ntfs](https://crates.io/crates/ntfs) | NTFS | MIT or Apache-2.0 |
 | [ext4-view](https://crates.io/crates/ext4-view) | ext2, ext3, ext4 | MIT or Apache-2.0 |
-| [lzfse_rust](https://crates.io/crates/lzfse_rust) | DMG | MIT or Apache-2.0 |
+| [lzfse_rust](https://crates.io/crates/lzfse_rust) | DMG, files compressed by macOS | MIT or Apache-2.0 |
 | [crc32fast](https://crates.io/crates/crc32fast), [sha1](https://crates.io/crates/sha1), [sha2](https://crates.io/crates/sha2) | Checksums | MIT or Apache-2.0 |
 | [image](https://crates.io/crates/image) | Picture previews | MIT or Apache-2.0 |
 | [windows](https://crates.io/crates/windows), windows-sys, windows-core, windows-numerics | Windows itself | MIT or Apache-2.0 |

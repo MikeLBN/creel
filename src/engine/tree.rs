@@ -61,9 +61,6 @@ impl Tree {
         }
         t
     }
-    pub fn warn(&mut self, s: &str) {
-        self.info.warnings.push(s.into());
-    }
 }
 
 /// Damaged files can trip up a library. That must not take the program down.
