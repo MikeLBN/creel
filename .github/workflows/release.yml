@@ -5,6 +5,8 @@ on:
     branches: [main]
     paths-ignore: ['**.md', 'docs/**']
   workflow_dispatch:
+  # The first build starts when the repository is made public.
+  public:
 
 permissions:
   contents: write

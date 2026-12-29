@@ -1298,7 +1298,22 @@ impl App {
                     p.fill(a, t.list);
                     p.fill(r(0.0, a.h - 1.0, a.w, 1.0), t.line);
                 });
-                CDRF_NOTIFYITEMDRAW as isize
+                (CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as isize
+            }
+            CDDS_POSTPAINT => {
+                // Windows fills the room after the last column in its own color.
+                let mut q = client(d.hdr.hwndFrom);
+                let mut last = RECT::default();
+                send(d.hdr.hwndFrom, HDM_GETITEMRECT, self.columns().len() - 1, &mut last as *mut _ as isize);
+                q.left = last.right;
+                if q.left < q.right {
+                    draw::into(d.hdc, q, s, |p| {
+                        let (w, h) = ((q.right - q.left) as f32 / s, q.bottom as f32 / s);
+                        p.fill(r(0.0, 0.0, w, h), t.list);
+                        p.fill(r(0.0, h - 1.0, w, 1.0), t.line);
+                    });
+                }
+                CDRF_DODEFAULT as isize
             }
             CDDS_ITEMPREPAINT => {
                 let i = d.dwItemSpec;
