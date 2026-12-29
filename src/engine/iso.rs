@@ -171,7 +171,7 @@ pub fn open(source: &Source) -> Result<Box<dyn Archive>> {
     }
     let only_notice = entries.len() == 1 && entries[0].path.to_ascii_lowercase().starts_with("readme");
     if only_notice && len > 100 << 20 {
-        warnings.push("This disc keeps its files in a UDF file system, which Creel can't read yet.".into());
+        warnings.push("This disc keeps its files in a UDF file system, which is damaged or of a kind Creel can't read.".into());
     }
     let info = Info { format: "ISO".into(), comment: label, warnings, ..Default::default() };
     Ok(Box::new(Iso { r, entries, at, info }))

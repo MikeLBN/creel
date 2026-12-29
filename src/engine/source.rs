@@ -17,7 +17,11 @@ pub struct Source {
     pub path: Option<PathBuf>,
     pieces: Vec<PathBuf>,
     memory: Option<Arc<[u8]>>,
+    made: Option<Opener>,
 }
+
+/// Opens a file that only exists inside another one, like a disk in an image.
+pub type Opener = Arc<dyn Fn() -> Result<Reader> + Send + Sync>;
 
 impl Source {
     pub fn file(path: &Path) -> Result<Source> {
@@ -33,11 +37,21 @@ impl Source {
                 pieces.push(p);
             }
         }
-        Ok(Source { name, path: Some(path.to_path_buf()), pieces, memory: None })
+        Ok(Source { name, path: Some(path.to_path_buf()), pieces, memory: None, made: None })
     }
 
     pub fn memory(name: &str, data: Vec<u8>) -> Source {
-        Source { name: name.into(), path: None, pieces: vec![], memory: Some(data.into()) }
+        Source { name: name.into(), path: None, pieces: vec![], memory: Some(data.into()), made: None }
+    }
+
+    pub fn made(name: &str, open: Opener) -> Source {
+        Source { name: name.into(), path: None, pieces: vec![], memory: None, made: Some(open) }
+    }
+
+    /// `len` bytes of this source from `at` on, as a source of its own.
+    pub fn part(&self, name: &str, at: u64, len: u64) -> Source {
+        let whole = self.clone();
+        Source::made(name, Arc::new(move || Ok(Box::new(Slice::new(whole.raw()?, at, len)))))
     }
 
     /// The name without the number of the first piece.
@@ -52,6 +66,9 @@ impl Source {
     pub fn raw(&self) -> Result<Reader> {
         if let Some(m) = &self.memory {
             return Ok(Box::new(Cursor::new(m.clone())));
+        }
+        if let Some(open) = &self.made {
+            return open();
         }
         if self.pieces.len() == 1 {
             return Ok(Box::new(open_shared(&self.pieces[0])?));
@@ -167,4 +184,47 @@ impl<R: Seek> Seek for Offset<R> {
         };
         p.checked_sub(self.base).ok_or(io::ErrorKind::InvalidInput.into())
     }
+}
+
+/// Part of a reader, cut off at both ends.
+pub struct Slice<R> {
+    inner: R,
+    at: u64,
+    len: u64,
+    pos: u64,
+}
+
+impl<R> Slice<R> {
+    pub fn new(inner: R, at: u64, len: u64) -> Self {
+        Slice { inner, at, len, pos: 0 }
+    }
+}
+
+impl<R: Read + Seek> Read for Slice<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = buf.len().min(self.len.saturating_sub(self.pos).min(1 << 30) as usize);
+        if n == 0 {
+            return Ok(0);
+        }
+        self.inner.seek(SeekFrom::Start(self.at.checked_add(self.pos).ok_or(io::ErrorKind::InvalidData)?))?;
+        let n = self.inner.read(&mut buf[..n])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl<R> Seek for Slice<R> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.pos = seek_to(to, self.pos, self.len)?;
+        Ok(self.pos)
+    }
+}
+
+pub fn seek_to(to: SeekFrom, pos: u64, len: u64) -> io::Result<u64> {
+    match to {
+        SeekFrom::Start(p) => Some(p),
+        SeekFrom::End(d) => len.checked_add_signed(d),
+        SeekFrom::Current(d) => pos.checked_add_signed(d),
+    }
+    .ok_or(io::ErrorKind::InvalidInput.into())
 }

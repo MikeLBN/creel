@@ -1,5 +1,6 @@
 //! The archive engine. Nothing in here touches the user interface, and every
-//! format is read by a library written in Rust.
+//! format is read by code written in Rust, but for Zstandard inside 7z, which
+//! goes through the reference library.
 
 pub mod create;
 pub mod extract;
@@ -9,7 +10,14 @@ pub mod preview;
 pub mod source;
 pub mod update;
 
+mod arj;
 mod cabinet;
+mod chm;
+mod disk;
+mod dmg;
+mod fat;
+mod hfs;
+mod installer;
 mod iso;
 mod lha;
 mod rar;
@@ -17,7 +25,12 @@ mod sevenz;
 mod simple;
 mod single;
 pub use single::Codec as TarCodec;
+mod squash;
 mod tarball;
+mod tree;
+mod udf;
+mod volumes;
+mod wim;
 mod zipper;
 
 use std::fmt;
@@ -252,8 +265,20 @@ pub const FORMATS: &[(&str, &[&str])] = &[
     ("Brotli", &["br"]),
     ("Compress", &["z", "taz"]),
     ("CAB", &["cab"]),
-    ("ISO", &["iso"]),
+    ("ISO", &["iso", "udf"]),
+    ("WIM", &["wim", "swm"]),
+    ("MSI", &["msi", "msm"]),
+    ("DMG", &["dmg"]),
+    ("VHD", &["vhd"]),
+    ("VHDX", &["vhdx"]),
+    ("VMDK", &["vmdk"]),
+    ("VDI", &["vdi"]),
+    ("QCOW2", &["qcow2", "qcow"]),
+    ("Disk image", &["img", "ima"]),
+    ("SquashFS", &["squashfs", "sfs", "snap"]),
+    ("CHM", &["chm"]),
     ("LZH", &["lzh", "lha"]),
+    ("ARJ", &["arj"]),
     ("CPIO", &["cpio"]),
     ("AR", &["a", "ar", "deb", "lib"]),
     ("RPM", &["rpm"]),
@@ -262,7 +287,7 @@ pub const FORMATS: &[(&str, &[&str])] = &[
 /// Whether double-clicking a file with this name should look inside it.
 /// Office files and the like are ZIP archives too, but open in their own app.
 pub fn opens_as_archive(name: &str) -> bool {
-    const APPS: &[&str] = &["docx", "xlsx", "pptx", "odt", "ods", "odp", "epub", "a", "lib", "gem", "rmskin", "msix", "appx", "vsix"];
+    const APPS: &[&str] = &["docx", "xlsx", "pptx", "odt", "ods", "odp", "epub", "a", "lib", "gem", "rmskin", "msix", "appx", "vsix", "chm", "msi", "msm"];
     let ext = extension(name);
     if ext.len() == 3 && ext.bytes().all(|b| b.is_ascii_digit()) {
         return ext == "001";
@@ -326,8 +351,30 @@ pub fn open(source: &Source, password: Option<&str>, ctx: &Ctx) -> Result<Box<dy
     if at(0, b"\xED\xAB\xEE\xDB") {
         return simple::open_rpm(source, ctx);
     }
-    if at(32769, b"CD001") {
-        return iso::open(source);
+    if at(32769, b"CD001") || at(32769, b"BEA01") {
+        // Windows discs only have a notice in the older file system.
+        let plain = if at(32769, b"CD001") { Some(iso::open(source)?) } else { None };
+        let few = plain.as_ref().is_none_or(|a| a.entries().len() < 3);
+        if few && udf::there(source) {
+            match tree::guard(|| udf::open(source)) {
+                Ok(v) if plain.as_ref().is_none_or(|a| v.entries.len() > a.entries().len()) => return Ok(v.archive()),
+                Err(e) if plain.is_none() => return Err(e),
+                _ => {}
+            }
+        }
+        return plain.ok_or(Error::NotArchive);
+    }
+    if at(0, b"MSWIM\0\0\0") {
+        return tree::guard(|| wim::open(source)).map(tree::Volume::archive);
+    }
+    if at(0, b"ITSF") {
+        return tree::guard(|| chm::open(source)).map(tree::Volume::archive);
+    }
+    if at(0, b"\x60\xEA") {
+        return tree::guard(|| arj::open(source, password));
+    }
+    if at(0, b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") {
+        return tree::guard(|| installer::msi(source)).map(|v| v.solid(true));
     }
     if tarball::looks_like_tar(&head) {
         return tarball::open(source, single::Codec::Store, ctx);
@@ -340,8 +387,14 @@ pub fn open(source: &Source, password: Option<&str>, ctx: &Ctx) -> Result<Box<dy
         "br" => return single::open(source, single::Codec::Brotli, ctx),
         _ => {}
     }
+    if let Some(a) = tree::guard(|| disk::open(source))? {
+        return Ok(a);
+    }
     // A program can carry an archive: installers and self-extracting files.
     if at(0, b"MZ") {
+        if let Some(pos) = installer::find(source)? {
+            return tree::guard(|| installer::nsis(source, pos)).map(|v| v.solid(true));
+        }
         if let Some(pos) = source.find(b"7z\xBC\xAF\x27\x1C\x00", 4 * 1024 * 1024)? {
             if let Ok(a) = sevenz::open(source, password, pos) {
                 return Ok(a);

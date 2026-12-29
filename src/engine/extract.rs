@@ -318,6 +318,10 @@ impl Writer<'_> {
 
     fn open(&mut self, i: usize) -> Result<Option<Out>> {
         let e = &self.entries[i];
+        if e.dir && e.path.is_empty() {
+            // "tar ." also lists the folder itself.
+            return Ok(None);
+        }
         let Some(path) = self.target(e) else {
             self.problem(i, "Left out: its path leads outside the target folder.");
             return Ok(None);

@@ -26,9 +26,14 @@ Settings are kept in `Creel.ini` next to the program. The registry is only touch
 |---|---|
 | Opens, makes and changes | 7z, ZIP, TAR |
 | Opens and makes | TAR.GZ, TAR.BZ2, TAR.XZ |
-| Opens | RAR (old and new, with passwords, in parts), GZ, BZ2, XZ, Zstandard, LZMA, LZIP, LZ4, Brotli, Z, CAB, ISO, LZH, CPIO, AR, DEB, RPM |
+| Opens | RAR (old and new, with passwords, in parts), GZ, BZ2, XZ, Zstandard, LZMA, LZIP, LZ4, Brotli, Z, CAB, LZH, ARJ, CPIO, AR, DEB, RPM |
+| Discs and disk images | ISO, UDF, DMG, IMG, VHD, VHDX, VMDK, VDI, QCOW2 |
+| File systems on them | NTFS, FAT, exFAT, ext2/3/4, HFS+, SquashFS |
+| Windows files | WIM, CHM, MSI installers, NSIS installers |
 
-Not supported yet: ARJ, WIM, MSI, UDF discs, DMG, virtual disks (VHD, VMDK, VDI, QCOW2), disk images (NTFS, FAT, ext), SquashFS, CHM, installers, and Zstandard inside 7z.
+Installers run on a double-click as usual. To open one instead, right-click it and pick "Look inside as an archive".
+
+Not supported: APFS disks and encrypted disk images (their partitions are shown as one file), ESD and other WIM files packed with LZMS, disks that only hold the changes to another disk, files compressed by NTFS or macOS, SquashFS with LZO, NSIS installers with BZIP2, and Inno Setup installers.
 
 ## Untrusted archives
 
@@ -52,8 +57,13 @@ This software was made by Claude (an AI), directed by MikeLBN. It is provided as
 | [lz4_flex](https://crates.io/crates/lz4_flex) | LZ4 | MIT |
 | [brotli](https://crates.io/crates/brotli) | Brotli | BSD-3-Clause and MIT |
 | [tar](https://crates.io/crates/tar) | TAR | MIT or Apache-2.0 |
-| [lzxd](https://crates.io/crates/lzxd) | CAB | MIT or Apache-2.0 |
-| [delharc](https://crates.io/crates/delharc) | LZH | MIT or Apache-2.0 |
+| [lzxd](https://crates.io/crates/lzxd) | CAB, CHM | MIT or Apache-2.0 |
+| [delharc](https://crates.io/crates/delharc) | LZH, ARJ | MIT or Apache-2.0 |
+| [zstd](https://crates.io/crates/zstd) with the [reference library](https://github.com/facebook/zstd) in C | Zstandard inside 7z | MIT; BSD-3-Clause |
+| [msi](https://crates.io/crates/msi) | MSI | MIT |
+| [ntfs](https://crates.io/crates/ntfs) | NTFS | MIT or Apache-2.0 |
+| [ext4-view](https://crates.io/crates/ext4-view) | ext2, ext3, ext4 | MIT or Apache-2.0 |
+| [lzfse_rust](https://crates.io/crates/lzfse_rust) | DMG | MIT or Apache-2.0 |
 | [crc32fast](https://crates.io/crates/crc32fast), [sha1](https://crates.io/crates/sha1), [sha2](https://crates.io/crates/sha2) | Checksums | MIT or Apache-2.0 |
 | [image](https://crates.io/crates/image) | Picture previews | MIT or Apache-2.0 |
 | [windows](https://crates.io/crates/windows), windows-sys, windows-core, windows-numerics | Windows itself | MIT or Apache-2.0 |
