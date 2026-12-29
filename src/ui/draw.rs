@@ -1,0 +1,486 @@
+//! Drawing with Direct2D into an ordinary window, in layout units.
+
+use super::icons::Icon;
+use super::theme::Color;
+use super::win::*;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::System::Threading::*;
+use windows_numerics::{Matrix3x2, Vector2};
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct Style {
+    pub size: f32,
+    pub bold: bool,
+    pub align: Align,
+    pub wrap: bool,
+    pub mono: bool,
+}
+
+pub const BODY: Style = Style { size: 13.0, bold: false, align: Align::Left, wrap: false, mono: false };
+pub const SMALL: Style = Style { size: 12.0, ..BODY };
+pub const STRONG: Style = Style { bold: true, ..BODY };
+pub const TITLE: Style = Style { size: 18.0, bold: true, ..BODY };
+
+impl Style {
+    pub const fn center(self) -> Style {
+        Style { align: Align::Center, ..self }
+    }
+    pub const fn right(self) -> Style {
+        Style { align: Align::Right, ..self }
+    }
+    pub const fn wrap(self) -> Style {
+        Style { wrap: true, ..self }
+    }
+}
+
+struct Gfx {
+    d2d: ID2D1Factory,
+    dw: IDWriteFactory,
+    rt: Option<ID2D1DCRenderTarget>,
+    icons: HashMap<*const u8, ID2D1PathGeometry>,
+    fonts: HashMap<(u32, bool, Align, bool, bool), IDWriteTextFormat>,
+    family: HSTRING,
+}
+
+thread_local! {
+    static GFX: RefCell<Option<Gfx>> = const { RefCell::new(None) };
+}
+
+fn family(dw: &IDWriteFactory, names: &[PCWSTR]) -> HSTRING {
+    unsafe {
+        let mut c = None;
+        if dw.GetSystemFontCollection(&mut c, false).is_ok()
+            && let Some(c) = c
+        {
+            for n in names {
+                let (mut i, mut found) = (0, false.into());
+                if c.FindFamilyName(*n, &mut i, &mut found).is_ok() && found.as_bool() {
+                    return HSTRING::from_wide(n.as_wide());
+                }
+            }
+        }
+    }
+    hs("Segoe UI")
+}
+
+fn with<T>(f: impl FnOnce(&mut Gfx) -> T) -> T {
+    GFX.with(|g| {
+        let mut g = g.borrow_mut();
+        let g = g.get_or_insert_with(|| unsafe {
+            let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).expect("DirectWrite");
+            let family = family(&dw, &[w!("Segoe UI Variable Text"), w!("Segoe UI"), w!("Open Sans")]);
+            Gfx {
+                d2d: D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).expect("Direct2D"),
+                dw,
+                rt: None,
+                icons: HashMap::new(),
+                fonts: HashMap::new(),
+                family,
+            }
+        });
+        f(g)
+    })
+}
+
+impl Gfx {
+    fn font(&mut self, s: Style) -> IDWriteTextFormat {
+        let key = ((s.size * 10.0) as u32, s.bold, s.align, s.wrap, s.mono);
+        if let Some(f) = self.fonts.get(&key) {
+            return f.clone();
+        }
+        unsafe {
+            let fam = if s.mono { hs("Consolas") } else { self.family.clone() };
+            let weight = if s.bold { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
+            let f = self
+                .dw
+                .CreateTextFormat(&fam, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, s.size, w!("en-us"))
+                .expect("text format");
+            let _ = f.SetTextAlignment(match s.align {
+                Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+                Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            });
+            if s.wrap {
+                let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            } else {
+                let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                let t = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() };
+                if let Ok(sign) = self.dw.CreateEllipsisTrimmingSign(&f) {
+                    let _ = f.SetTrimming(&t, &sign);
+                }
+            }
+            self.fonts.insert(key, f.clone());
+            f
+        }
+    }
+
+    fn icon(&mut self, i: Icon) -> ID2D1PathGeometry {
+        let d = &self.d2d;
+        self.icons.entry(i.as_ptr()).or_insert_with(|| svg_path(d, i).expect("icon")).clone()
+    }
+}
+
+/// The font as GDI knows it, for native controls.
+pub fn gdi_font(s: Style, scale: f32) -> HFONT {
+    let fam = if s.mono { hs("Consolas") } else { with(|g| g.family.clone()) };
+    unsafe {
+        CreateFontW(
+            -(s.size * scale).round() as i32,
+            0,
+            0,
+            0,
+            if s.bold { 600 } else { 400 },
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            0,
+            &fam,
+        )
+    }
+}
+
+/// Width and height of a text, wrapped at `max` if the style wraps.
+pub fn measure(text: &str, s: Style, max: f32) -> (f32, f32) {
+    with(|g| unsafe {
+        let f = g.font(Style { align: Align::Left, ..s });
+        let t: Vec<u16> = text.encode_utf16().collect();
+        let Ok(l) = g.dw.CreateTextLayout(&t, &f, max, 10_000.0) else { return (0.0, 0.0) };
+        let mut m = DWRITE_TEXT_METRICS::default();
+        let _ = l.GetMetrics(&mut m);
+        (m.widthIncludingTrailingWhitespace.ceil(), m.height.ceil())
+    })
+}
+
+/// A picture ready to be drawn, kept as pixels.
+pub struct Picture {
+    pub w: u32,
+    pub h: u32,
+    /// Premultiplied BGRA.
+    pub px: Vec<u8>,
+}
+
+pub struct Paint {
+    rt: ID2D1DCRenderTarget,
+}
+
+fn cf(c: Color, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { r: (c.0 >> 16 & 255) as f32 / 255.0, g: (c.0 >> 8 & 255) as f32 / 255.0, b: (c.0 & 255) as f32 / 255.0, a }
+}
+
+fn rf(a: R) -> D2D_RECT_F {
+    D2D_RECT_F { left: a.x, top: a.y, right: a.right(), bottom: a.bottom() }
+}
+
+/// Draws into `dc`, over the given pixels of it.
+pub fn into(dc: HDC, q: RECT, scale: f32, f: impl FnOnce(&Paint)) {
+    if q.right <= q.left || q.bottom <= q.top {
+        return;
+    }
+    for _ in 0..2 {
+        let rt = with(|g| {
+            if g.rt.is_none() {
+                let p = D2D1_RENDER_TARGET_PROPERTIES {
+                    r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                    pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+                    ..Default::default()
+                };
+                g.rt = unsafe { g.d2d.CreateDCRenderTarget(&p).ok() };
+            }
+            g.rt.clone()
+        });
+        let Some(rt) = rt else { return };
+        unsafe {
+            if rt.BindDC(dc, &q).is_err() {
+                with(|g| g.rt = None);
+                continue;
+            }
+            rt.SetDpi(96.0 * scale, 96.0 * scale);
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+            rt.BeginDraw();
+            f(&Paint { rt: rt.clone() });
+            // The graphics driver may have been restarted; the next paint
+            // starts over with a new target.
+            if rt.EndDraw(None, None).is_err() {
+                with(|g| g.rt = None);
+                redraw(WindowFromDC(dc));
+            }
+        }
+        return;
+    }
+}
+
+/// Answers WM_PAINT without flicker.
+pub fn window(h: HWND, f: impl FnOnce(&Paint, R)) {
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        let dc = BeginPaint(h, &mut ps);
+        let q = client(h);
+        if q.right > 0 && q.bottom > 0 {
+            let mem = CreateCompatibleDC(Some(dc));
+            let bmp = CreateCompatibleBitmap(dc, q.right, q.bottom);
+            let old = SelectObject(mem, bmp.into());
+            into(mem, q, scale(h), |p| f(p, area(h)));
+            let _ = BitBlt(dc, 0, 0, q.right, q.bottom, Some(mem), 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteDC(mem);
+        }
+        let _ = EndPaint(h, &ps);
+    }
+}
+
+impl Paint {
+    fn brush(&self, c: Color, a: f32) -> ID2D1SolidColorBrush {
+        unsafe { self.rt.CreateSolidColorBrush(&cf(c, a), None).expect("brush") }
+    }
+    pub fn fill(&self, a: R, c: Color) {
+        unsafe { self.rt.FillRectangle(&rf(a), &self.brush(c, 1.0)) }
+    }
+    pub fn round(&self, a: R, radius: f32, c: Color) {
+        let q = D2D1_ROUNDED_RECT { rect: rf(a), radiusX: radius, radiusY: radius };
+        unsafe { self.rt.FillRoundedRectangle(&q, &self.brush(c, 1.0)) }
+    }
+    pub fn outline(&self, a: R, radius: f32, c: Color) {
+        let q = D2D1_ROUNDED_RECT { rect: rf(a.inset(0.5, 0.5)), radiusX: radius, radiusY: radius };
+        unsafe { self.rt.DrawRoundedRectangle(&q, &self.brush(c, 1.0), 1.0, None) }
+    }
+    pub fn circle(&self, x: f32, y: f32, radius: f32, c: Color) {
+        let e = D2D1_ELLIPSE { point: Vector2 { X: x, Y: y }, radiusX: radius, radiusY: radius };
+        unsafe { self.rt.FillEllipse(&e, &self.brush(c, 1.0)) }
+    }
+    pub fn text(&self, s: &str, a: R, st: Style, c: Color) {
+        let f = with(|g| g.font(st));
+        let t: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            self.rt.DrawText(&t, &f, &rf(a), &self.brush(c, 1.0), D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+        }
+    }
+    /// An icon drawn `size` wide with its top left corner at the point.
+    pub fn icon(&self, i: Icon, x: f32, y: f32, size: f32, c: Color) {
+        let g = with(|g| g.icon(i));
+        let k = size / 20.0;
+        unsafe {
+            self.rt.SetTransform(&Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: x, M32: y });
+            self.rt.FillGeometry(&g, &self.brush(c, 1.0), None);
+            self.rt.SetTransform(&Matrix3x2::identity());
+        }
+    }
+    /// A tab shape: round on top, flaring out at the bottom.
+    pub fn tab(&self, a: R, c: Color) {
+        let (l, t, rr, b) = (a.x, a.y, a.right(), a.bottom());
+        let q = 8.0;
+        let d = format!(
+            "M{} {b}A{q} {q} 0 0 0 {l} {}V{}A{q} {q} 0 0 1 {} {t}H{}A{q} {q} 0 0 1 {rr} {}V{}A{q} {q} 0 0 0 {} {b}Z",
+            l - q, b - q, t + q, l + q, rr - q, t + q, b - q, rr + q
+        );
+        if let Ok(g) = with(|g| svg_path(&g.d2d, &d)) {
+            unsafe { self.rt.FillGeometry(&g, &self.brush(c, 1.0), None) }
+        }
+    }
+    pub fn clip(&self, a: R, f: impl FnOnce()) {
+        unsafe {
+            self.rt.PushAxisAlignedClip(&rf(a), D2D1_ANTIALIAS_MODE_ALIASED);
+            f();
+            self.rt.PopAxisAlignedClip();
+        }
+    }
+    pub fn picture(&self, p: &Picture, a: R) {
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        unsafe {
+            if let Ok(b) = self.rt.CreateBitmap(D2D_SIZE_U { width: p.w, height: p.h }, Some(p.px.as_ptr() as _), p.w * 4, &props) {
+                self.rt.DrawBitmap(&b, Some(&rf(a)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            }
+        }
+    }
+}
+
+/// Turns the path data of an SVG into a shape.
+fn svg_path(d2d: &ID2D1Factory, d: &str) -> windows::core::Result<ID2D1PathGeometry> {
+    struct Read<'a> {
+        b: &'a [u8],
+        i: usize,
+    }
+    impl Read<'_> {
+        fn skip(&mut self) {
+            while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b',' | b'\n') {
+                self.i += 1;
+            }
+        }
+        fn command(&mut self) -> Option<u8> {
+            self.skip();
+            let c = *self.b.get(self.i)?;
+            c.is_ascii_alphabetic().then(|| {
+                self.i += 1;
+                c
+            })
+        }
+        fn more(&mut self) -> bool {
+            self.skip();
+            self.b.get(self.i).is_some_and(|c| !c.is_ascii_alphabetic())
+        }
+        fn num(&mut self) -> f32 {
+            self.skip();
+            let s = self.i;
+            let (mut dot, mut exp) = (false, false);
+            while let Some(&c) = self.b.get(self.i) {
+                let ok = match c {
+                    b'0'..=b'9' => true,
+                    b'-' | b'+' => self.i == s || matches!(self.b[self.i - 1], b'e' | b'E'),
+                    b'.' if !dot && !exp => {
+                        dot = true;
+                        true
+                    }
+                    b'e' | b'E' if !exp => {
+                        exp = true;
+                        true
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    break;
+                }
+                self.i += 1;
+            }
+            std::str::from_utf8(&self.b[s..self.i]).ok().and_then(|t| t.parse().ok()).unwrap_or(0.0)
+        }
+        fn flag(&mut self) -> bool {
+            self.skip();
+            let v = self.b.get(self.i) == Some(&b'1');
+            self.i += 1;
+            v
+        }
+    }
+    unsafe {
+        let g = d2d.CreatePathGeometry()?;
+        let s = g.Open()?;
+        s.SetFillMode(D2D1_FILL_MODE_WINDING);
+        let v = |x: f32, y: f32| Vector2 { X: x, Y: y };
+        let mut p = Read { b: d.as_bytes(), i: 0 };
+        let (mut x, mut y, mut sx, mut sy) = (0f32, 0f32, 0f32, 0f32);
+        let mut ctrl = None;
+        let mut quad: Option<(f32, f32)> = None;
+        let mut open = false;
+        let mut cmd = b'M';
+        while p.i < p.b.len() {
+            if let Some(c) = p.command() {
+                cmd = c;
+            } else if !p.more() {
+                break;
+            }
+            let rel = cmd.is_ascii_lowercase();
+            let (ox, oy) = if rel { (x, y) } else { (0.0, 0.0) };
+            let up = cmd.to_ascii_uppercase();
+            if up == b'Z' {
+                if open {
+                    s.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    open = false;
+                }
+                (x, y) = (sx, sy);
+                ctrl = None;
+                continue;
+            }
+            if up == b'M' {
+                if open {
+                    s.EndFigure(D2D1_FIGURE_END_CLOSED);
+                }
+                (x, y) = (ox + p.num(), oy + p.num());
+                (sx, sy) = (x, y);
+                s.BeginFigure(v(x, y), D2D1_FIGURE_BEGIN_FILLED);
+                open = true;
+                ctrl = None;
+                cmd = if rel { b'l' } else { b'L' };
+                continue;
+            }
+            if !open {
+                s.BeginFigure(v(x, y), D2D1_FIGURE_BEGIN_FILLED);
+                open = true;
+            }
+            let mut next = None;
+            match up {
+                b'L' => {
+                    (x, y) = (ox + p.num(), oy + p.num());
+                    s.AddLine(v(x, y));
+                }
+                b'H' => {
+                    x = ox + p.num();
+                    s.AddLine(v(x, y));
+                }
+                b'V' => {
+                    y = oy + p.num();
+                    s.AddLine(v(x, y));
+                }
+                b'C' | b'S' => {
+                    let (ax, ay) = if up == b'C' {
+                        (ox + p.num(), oy + p.num())
+                    } else {
+                        ctrl.map_or((x, y), |(cx, cy)| (2.0 * x - cx, 2.0 * y - cy))
+                    };
+                    let (bx, by) = (ox + p.num(), oy + p.num());
+                    (x, y) = (ox + p.num(), oy + p.num());
+                    s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: v(ax, ay), point2: v(bx, by), point3: v(x, y) });
+                    next = Some((bx, by));
+                }
+                b'Q' | b'T' => {
+                    let (ax, ay) = if up == b'Q' {
+                        (ox + p.num(), oy + p.num())
+                    } else {
+                        quad.map_or((x, y), |(cx, cy)| (2.0 * x - cx, 2.0 * y - cy))
+                    };
+                    (x, y) = (ox + p.num(), oy + p.num());
+                    s.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT { point1: v(ax, ay), point2: v(x, y) });
+                    quad = Some((ax, ay));
+                    ctrl = None;
+                    continue;
+                }
+                b'A' => {
+                    let (rx, ry, rot) = (p.num(), p.num(), p.num());
+                    let (large, sweep) = (p.flag(), p.flag());
+                    (x, y) = (ox + p.num(), oy + p.num());
+                    s.AddArc(&D2D1_ARC_SEGMENT {
+                        point: v(x, y),
+                        size: D2D_SIZE_F { width: rx, height: ry },
+                        rotationAngle: rot,
+                        sweepDirection: if sweep { D2D1_SWEEP_DIRECTION_CLOCKWISE } else { D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE },
+                        arcSize: if large { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL },
+                    });
+                }
+                _ => break,
+            }
+            ctrl = next;
+            quad = None;
+        }
+        if open {
+            s.EndFigure(D2D1_FIGURE_END_CLOSED);
+        }
+        s.Close()?;
+        Ok(g)
+    }
+}
+
+/// Asks for normal priority work without slowing down the rest of the PC.
+pub fn gentle_thread() {
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
