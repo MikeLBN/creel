@@ -316,6 +316,51 @@ impl Paint {
 }
 
 /// Turns the path data of an SVG into a shape.
+/// An SVG arc as Bezier curves, by the endpoint formulas in the SVG standard.
+fn arc(from: (f32, f32), to: (f32, f32), radii: (f32, f32), rot: f32, large: bool, sweep: bool) -> Vec<[(f32, f32); 3]> {
+    use std::f32::consts::{FRAC_PI_2, TAU};
+    let (mut rx, mut ry) = (radii.0.abs(), radii.1.abs());
+    if from == to {
+        return vec![];
+    }
+    if rx < 1e-6 || ry < 1e-6 {
+        return vec![[from, to, to]];
+    }
+    let (sin, cos) = rot.to_radians().sin_cos();
+    let (dx, dy) = ((from.0 - to.0) / 2.0, (from.1 - to.1) / 2.0);
+    let (px, py) = (cos * dx + sin * dy, cos * dy - sin * dx);
+    let grow = (px / rx).powi(2) + (py / ry).powi(2);
+    if grow > 1.0 {
+        rx *= grow.sqrt();
+        ry *= grow.sqrt();
+    }
+    let below = (rx * py).powi(2) + (ry * px).powi(2);
+    let mut k = (((rx * ry).powi(2) - below) / below).max(0.0).sqrt();
+    if large == sweep {
+        k = -k;
+    }
+    let (qx, qy) = (k * rx * py / ry, -k * ry * px / rx);
+    let (cx, cy) = (cos * qx - sin * qy + (from.0 + to.0) / 2.0, sin * qx + cos * qy + (from.1 + to.1) / 2.0);
+    let start = ((py - qy) / ry).atan2((px - qx) / rx);
+    let mut turn = ((-py - qy) / ry).atan2((-px - qx) / rx) - start;
+    if sweep && turn < 0.0 {
+        turn += TAU;
+    } else if !sweep && turn > 0.0 {
+        turn -= TAU;
+    }
+    let n = (turn.abs() / FRAC_PI_2 - 1e-3).ceil().max(1.0);
+    let step = turn / n;
+    let h = 4.0 / 3.0 * (step / 4.0).tan();
+    let at = |x: f32, y: f32| (cx + cos * rx * x - sin * ry * y, cy + sin * rx * x + cos * ry * y);
+    (0..n as i32)
+        .map(|i| {
+            let (s0, c0) = (start + step * i as f32).sin_cos();
+            let (s1, c1) = (start + step * (i + 1) as f32).sin_cos();
+            [at(c0 - h * s0, s0 + h * c0), at(c1 + h * s1, s1 - h * c1), at(c1, s1)]
+        })
+        .collect()
+}
+
 fn svg_path(d2d: &ID2D1Factory, d: &str) -> windows::core::Result<ID2D1PathGeometry> {
     struct Read<'a> {
         b: &'a [u8],
@@ -456,14 +501,11 @@ fn svg_path(d2d: &ID2D1Factory, d: &str) -> windows::core::Result<ID2D1PathGeome
                 b'A' => {
                     let (rx, ry, rot) = (p.num(), p.num(), p.num());
                     let (large, sweep) = (p.flag(), p.flag());
-                    (x, y) = (ox + p.num(), oy + p.num());
-                    s.AddArc(&D2D1_ARC_SEGMENT {
-                        point: v(x, y),
-                        size: D2D_SIZE_F { width: rx, height: ry },
-                        rotationAngle: rot,
-                        sweepDirection: if sweep { D2D1_SWEEP_DIRECTION_CLOCKWISE } else { D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE },
-                        arcSize: if large { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL },
-                    });
+                    let to = (ox + p.num(), oy + p.num());
+                    for [a, b, c] in arc((x, y), to, (rx, ry), rot, large, sweep) {
+                        s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: v(a.0, a.1), point2: v(b.0, b.1), point3: v(c.0, c.1) });
+                    }
+                    (x, y) = to;
                 }
                 _ => break,
             }

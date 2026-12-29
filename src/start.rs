@@ -28,9 +28,9 @@ pub fn main() {
     if matches!(verb, "--extract-ask" | "--extract-here" | "--extract-folder" | "--add-ask" | "--add-7z" | "--add-zip") && !paths.is_empty() {
         let Some(all) = collect(verb, paths) else { return };
         app::register();
-        let a = app::create(settings, false);
+        app::create(settings, false);
         let v = verb.to_string();
-        app::post(move |_| job(a, &v, all));
+        app::post(move |a| job(a, &v, all));
         return app::pump();
     }
 

@@ -646,9 +646,3 @@ pub fn facts(owner: HWND, title: &str, rows: &[(String, String)]) {
     d.run(ok);
 }
 
-#[allow(unused)]
-fn unused(d: &Rc<Dialog>) {
-    plain(d);
-    let _ = draw::measure;
-    let _ = extract::BOMB;
-}

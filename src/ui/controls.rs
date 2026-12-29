@@ -68,7 +68,7 @@ unsafe extern "system" fn button_proc(h: HWND, m: u32, a: WPARAM, b: LPARAM, _: 
 fn paint_button(h: HWND, d: &Button) {
     let t = theme::get();
     let state = send(h, BM_GETSTATE, 0, 0) as u32;
-    let pushed = state & BST_PUSHED.0 != 0;
+    let pushed = state & BST_PUSHED != 0;
     let enabled = unsafe { IsWindowEnabled(h).as_bool() };
     let focus = unsafe { GetFocus() == h } && send(h, WM_QUERYUISTATE, 0, 0) as u32 & UISF_HIDEFOCUS == 0;
     let text = text_of(h).replace('&', "");

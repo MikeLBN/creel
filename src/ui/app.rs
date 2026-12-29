@@ -214,7 +214,7 @@ pub fn create(settings: Settings, visible: bool) -> &'static App {
     theme::refresh(mode(&settings));
     unsafe {
         let s = GetDpiForSystem() as f32 / 96.0;
-        let (w, h) = (settings.num("w", 1080) as f32, settings.num("h", 700) as f32);
+        let (w, h) = (settings.num("w", 1160) as f32, settings.num("h", 740) as f32);
         let hwnd = CreateWindowExW(
             WS_EX_APPWINDOW,
             CLASS,
@@ -354,23 +354,8 @@ pub fn pump() {
 }
 
 const COLS_DISK: &[(Col, &str, i32)] = &[(Col::Name, "Name", 380), (Col::Modified, "Modified", 150), (Col::Kind, "Type", 170), (Col::Size, "Size", 90)];
-const COLS_ARCHIVE: &[(Col, &str, i32)] = &[
-    (Col::Name, "Name", 320),
-    (Col::Size, "Size", 90),
-    (Col::Packed, "Packed", 90),
-    (Col::Modified, "Modified", 150),
-    (Col::Kind, "Type", 150),
-    (Col::Method, "Method", 130),
-    (Col::Crc, "CRC-32", 90),
-];
-const COLS_FOUND: &[(Col, &str, i32)] = &[
-    (Col::Name, "Name", 280),
-    (Col::Place, "Folder", 240),
-    (Col::Size, "Size", 90),
-    (Col::Packed, "Packed", 90),
-    (Col::Modified, "Modified", 150),
-    (Col::Kind, "Type", 150),
-];
+const COLS_ARCHIVE: &[(Col, &str, i32)] = &[(Col::Name, "Name", 260), (Col::Modified, "Modified", 150), (Col::Kind, "Type", 120), (Col::Size, "Size", 84), (Col::Packed, "Packed", 84), (Col::Method, "Method", 90)];
+const COLS_FOUND: &[(Col, &str, i32)] = &[(Col::Name, "Name", 260), (Col::Place, "Folder", 200), (Col::Modified, "Modified", 150), (Col::Size, "Size", 84)];
 const COLS_DRIVES: &[(Col, &str, i32)] = &[(Col::Name, "Name", 260), (Col::Kind, "Type", 200), (Col::Size, "Size", 100), (Col::Free, "Free", 100)];
 const SHAPES: [(&str, &[(Col, &str, i32)]); 4] = [("disk", COLS_DISK), ("archive", COLS_ARCHIVE), ("found", COLS_FOUND), ("drives", COLS_DRIVES)];
 
@@ -561,7 +546,10 @@ impl App {
     }
 
     pub fn refresh(&'static self) {
-        self.save_selection();
+        // What a listing under way is going to select stays.
+        if !self.with(|t| t.loading && !t.select.is_empty()) {
+            self.save_selection();
+        }
         self.fill();
     }
 
@@ -604,8 +592,12 @@ impl App {
                         t.error = Some(e.to_string());
                     }
                 }
+                let unset = t.select.is_empty();
                 drop(tabs);
                 if n == a.cur.get() {
+                    if unset {
+                        a.save_selection();
+                    }
                     a.arrange();
                 }
             });
@@ -659,7 +651,7 @@ impl App {
     }
 
     fn show_rows(&'static self) {
-        let (shape, n, want) = self.with(|t| (shape_of(t), t.rows.len(), std::mem::take(&mut t.select)));
+        let (shape, n, want) = self.with(|t| (shape_of(t), t.rows.len(), if t.loading { vec![] } else { std::mem::take(&mut t.select) }));
         self.filling.set(true);
         if shape != self.shape.get() {
             self.save_columns();
@@ -680,6 +672,7 @@ impl App {
                 };
                 send(self.list, LVM_INSERTCOLUMNW, i, &c as *const _ as isize);
             }
+            self.fit_columns();
             send(self.list, WM_SETREDRAW, 1, 0);
         }
         self.select_rows(&[]);
@@ -705,6 +698,18 @@ impl App {
         redraw(self.h);
     }
 
+    /// The name column takes the room the others leave.
+    fn fit_columns(&self) {
+        let n = SHAPES.get(self.shape.get() as usize).map_or(0, |s| s.1.len());
+        let s = scale(self.h);
+        let bar = unsafe { GetSystemMetrics(SM_CXVSCROLL) };
+        let rest: i32 = (1..n).map(|i| send(self.list, LVM_GETCOLUMNWIDTH, i, 0) as i32).sum();
+        let w = (self.list_area().0.w * s) as i32 - bar - rest;
+        if n > 0 {
+            send(self.list, LVM_SETCOLUMNWIDTH, 0, w.max((160.0 * s) as i32) as isize);
+        }
+    }
+
     fn save_columns(&self) {
         let Some((name, cols)) = SHAPES.get(self.shape.get() as usize) else { return };
         let s = scale(self.h);
@@ -720,9 +725,9 @@ impl App {
     }
 
     pub fn select_rows(&self, rows: &[usize]) {
-        self.state(-1, LIST_VIEW_ITEM_STATE_FLAGS(0), LVIS_SELECTED | LVIS_FOCUSED);
+        self.state(-1, LIST_VIEW_ITEM_STATE_FLAGS(0), LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0));
         for (n, &i) in rows.iter().enumerate() {
-            let s = if n == 0 { LVIS_SELECTED | LVIS_FOCUSED } else { LVIS_SELECTED };
+            let s = if n == 0 { LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0) } else { LVIS_SELECTED };
             self.state(i as i32, s, s);
         }
     }
@@ -822,6 +827,7 @@ impl App {
         let s = scale(self.h);
         let (l, p) = self.list_area();
         place(self.list, l, s);
+        self.fit_columns();
         self.preview.place(p, s);
         place_edit(self.search, self.search_frame(), 34.0, 30.0, s);
         place_edit(self.address, self.address_frame(), 12.0, 12.0, s);
@@ -1229,7 +1235,8 @@ impl App {
         let list_focus = unsafe { GetFocus() == self.list };
         let hot = self.hot_row.get() == i as i32 || self.drop_row.get() == i as i32;
         let h = (q.bottom - q.top) as f32 / s;
-        let w = view.right as f32 / s;
+        let columns: isize = (0..self.columns().len()).map(|n| send(self.list, LVM_GETCOLUMNWIDTH, n, 0)).sum();
+        let w = (view.right as f32 / s).min(left + columns as f32 / s + 4.0);
         let back = if selected {
             if list_focus { t.select } else { t.select.mix(t.list, 0.45) }
         } else if hot {
@@ -1238,7 +1245,7 @@ impl App {
             t.list
         };
         draw::into(d.hDC, q, s, |p| {
-            p.fill(r(0.0, 0.0, w.max((q.right as f32) / s), h), t.list);
+            p.fill(r(0.0, 0.0, (q.right as f32) / s, h), t.list);
             let bar = r(4.0, 1.0, w - 8.0, h - 2.0);
             if selected || hot {
                 p.round(bar, 4.0, back);
@@ -1742,6 +1749,26 @@ fn cell(r: &Row, c: Col) -> String {
     }
 }
 
+/// Keeps the field for a new name beside the icon; the list puts it on top.
+unsafe extern "system" fn rename_proc(h: HWND, m: u32, a: WPARAM, b: LPARAM, _: usize, _: usize) -> LRESULT {
+    if m == WM_WINDOWPOSCHANGING
+        && let Some(app) = app()
+    {
+        let q = unsafe { &mut *(b.0 as *mut WINDOWPOS) };
+        let s = scale(app.list);
+        let i = send(app.list, LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize);
+        let mut row = RECT::default();
+        send(app.list, LVM_GETITEMRECT, i.max(0) as usize, &mut row as *mut _ as isize);
+        let height = (22.0 * s) as i32;
+        q.x = row.left + (34.0 * s) as i32;
+        q.y = row.top + (row.bottom - row.top - height) / 2;
+        q.cx = (send(app.list, LVM_GETCOLUMNWIDTH, 0, 0) as i32 - (40.0 * s) as i32).max((80.0 * s) as i32);
+        q.cy = height;
+        q.flags &= !(SWP_NOMOVE | SWP_NOSIZE);
+    }
+    unsafe { DefSubclassProc(h, m, a, b) }
+}
+
 unsafe extern "system" fn list_proc(h: HWND, m: u32, a: WPARAM, b: LPARAM, _: usize, _: usize) -> LRESULT {
     let Some(app) = app() else { return unsafe { DefSubclassProc(h, m, a, b) } };
     match m {
@@ -1780,10 +1807,9 @@ unsafe extern "system" fn list_proc(h: HWND, m: u32, a: WPARAM, b: LPARAM, _: us
         }
         WM_XBUTTONUP | WM_APPCOMMAND => return unsafe { SendMessageW(app.h, m, Some(a), Some(b)) },
         WM_SETFOCUS | WM_KILLFOCUS => redraw(h),
-        // The label field is placed over the icon otherwise.
         WM_CTLCOLOREDIT => return field_color(HDC(a.0 as _), theme::get().field),
         WM_PAINT => {
-            let r = unsafe { DefSubclassProc(h, m, a, b) };
+            let res = unsafe { DefSubclassProc(h, m, a, b) };
             let text = app.tabs.try_borrow().ok().and_then(|t| {
                 let t = t.get(app.cur.get())?;
                 if !t.rows.is_empty() || t.loading {
@@ -1810,7 +1836,7 @@ unsafe extern "system" fn list_proc(h: HWND, m: u32, a: WPARAM, b: LPARAM, _: us
                     ReleaseDC(Some(h), dc);
                 }
             }
-            return r;
+            return res;
         }
         _ => {}
     }
@@ -2172,6 +2198,9 @@ unsafe fn notify(app: &'static App, b: LPARAM) -> LRESULT {
         LVN_BEGINDRAG => actions::drag(app),
         LVN_BEGINLABELEDITW => {
             let e = HWND(send(app.list, LVM_GETEDITCONTROL, 0, 0) as _);
+            unsafe {
+                let _ = SetWindowSubclass(e, Some(rename_proc), 1, 0);
+            }
             return LRESULT(isize::from(!actions::begin_rename(app, e)));
         }
         LVN_ENDLABELEDITW => {
@@ -2187,6 +2216,3 @@ unsafe fn notify(app: &'static App, b: LPARAM) -> LRESULT {
     }
     LRESULT(0)
 }
-
-#[allow(unused)]
-fn keep(_: Error) {}

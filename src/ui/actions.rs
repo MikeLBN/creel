@@ -115,7 +115,7 @@ pub fn open_nested(app: &'static App, a: &Rc<Opened>, row: &Row, new_tab: bool) 
             let data = unlocked(w, &shared, &name, |g| {
                 let mut want = vec![false; g.entries().len()];
                 want[entry] = true;
-                preview::read_small(&mut **g, &want, MAX, &w.ctx)
+                preview::read_small(&mut ***g, &want, MAX, &w.ctx)
             })?;
             let s = Source::memory(&name, data);
             w.with_password(&name, |pw| load(s.clone(), pw, &w.ctx))

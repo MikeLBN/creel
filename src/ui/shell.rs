@@ -229,6 +229,9 @@ pub fn file_op(owner: HWND, op: FileOp) -> Result<bool> {
             FileOp::Rename(p, name) => f.RenameItem(&item(p)?, &hs(name), None)?,
             FileOp::NewFolder(p, name) => f.NewItem(&item(p)?, 0x10, &hs(name), None, None)?,
         }
+        if cfg!(test) {
+            flags |= FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+        }
         f.SetOperationFlags(flags)?;
         f.PerformOperations()?;
         Ok(!f.GetAnyOperationsAborted()?.as_bool())
@@ -690,4 +693,36 @@ pub fn date_text(ticks: u64) -> String {
         GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS, Some(&t), None, Some(&mut b));
     }
     format!("{} {}", from_wide(&a), from_wide(&b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The jobs handed to Windows: new folder, copy, rename, move, recycle, delete.
+    #[test]
+    fn file_ops() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let d = std::env::temp_dir().join(format!("creel-ops-{}", std::process::id()));
+        let to = d.join("to");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.txt"), "a").unwrap();
+        macro_rules! run {
+            ($op:expr) => {
+                assert!(file_op(HWND::default(), $op).unwrap())
+            };
+        }
+        run!(FileOp::NewFolder(&d, "to"));
+        run!(FileOp::Copy(&[d.join("a.txt")], &to));
+        run!(FileOp::Rename(&to.join("a.txt"), "b.txt"));
+        assert!(to.join("b.txt").is_file() && d.join("a.txt").is_file());
+        run!(FileOp::Move(&[to.join("b.txt")], &d));
+        assert!(d.join("b.txt").is_file() && !to.join("b.txt").exists());
+        run!(FileOp::Delete(&[d.join("a.txt")], false));
+        run!(FileOp::Delete(&[d.join("b.txt")], true));
+        assert!(!d.join("a.txt").exists() && !d.join("b.txt").exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }

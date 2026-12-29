@@ -1,0 +1,67 @@
+# Creel
+
+A file manager for archives on Windows, written in Rust. It opens, makes and changes archives without 7-Zip installed.
+
+![The main window](docs/window.png)
+
+Get `Creel.exe` from the [latest release](https://github.com/MikeLBN/creel/releases/latest). It is one file with no installer.
+
+## What it does
+
+- Browses folders and archives in tabs, with search
+- Previews text and pictures inside an archive without unpacking them to disk
+- Extracts everything or a selection, by button, copy and paste, or by dragging files out
+- Makes 7z, ZIP, TAR, TAR.GZ, TAR.BZ2 and TAR.XZ archives, with passwords for 7z and ZIP, and in pieces
+- Changes 7z, ZIP and TAR archives: add, rename, delete, new folder. The new archive is checked before it replaces the old one
+- Tests archives and shows checksums
+- Optional entries in Explorer's right-click menu and under "Open with"
+- Light and dark, following Windows
+- Updates itself from this page
+
+Settings are kept in `Creel.ini` next to the program. The registry is only touched when you turn on the right-click menu or "Open with" in Settings, and turning them off removes everything again.
+
+## Formats
+
+| | |
+|---|---|
+| Opens, makes and changes | 7z, ZIP, TAR |
+| Opens and makes | TAR.GZ, TAR.BZ2, TAR.XZ |
+| Opens | RAR (old and new, with passwords, in parts), GZ, BZ2, XZ, Zstandard, LZMA, LZIP, LZ4, Brotli, Z, CAB, ISO, LZH, CPIO, AR, DEB, RPM |
+
+Not supported yet: ARJ, WIM, MSI, UDF discs, DMG, virtual disks (VHD, VMDK, VDI, QCOW2), disk images (NTFS, FAT, ext), SquashFS, CHM, installers, and Zstandard inside 7z.
+
+## Untrusted archives
+
+File names that would land outside the chosen folder are kept inside it, links become plain copies or are left out, archives that unpack to an absurd size stop with a question, nothing is overwritten without asking, and files from a downloaded archive keep the mark that makes Windows warn about them.
+
+## Disclaimer
+
+This software was made by Claude (an AI), directed by MikeLBN. It is provided as is, without any guarantees or liability. Keep backups of anything that matters.
+
+## Dependencies
+
+| Library | Used for | License |
+|---|---|---|
+| [sevenz-rust2](https://crates.io/crates/sevenz-rust2) | 7z | Apache-2.0 |
+| [lzma-rust2](https://crates.io/crates/lzma-rust2) | XZ, LZMA, LZIP | Apache-2.0 |
+| [zip](https://crates.io/crates/zip) | ZIP | MIT |
+| [rars](https://crates.io/crates/rars) | RAR | Apache-2.0 |
+| [flate2](https://crates.io/crates/flate2) with [zlib-rs](https://crates.io/crates/zlib-rs) | GZIP, Deflate | MIT or Apache-2.0; Zlib |
+| [bzip2](https://crates.io/crates/bzip2) with [libbz2-rs-sys](https://crates.io/crates/libbz2-rs-sys) | BZIP2 | MIT or Apache-2.0; bzip2-1.0.6 |
+| [ruzstd](https://crates.io/crates/ruzstd) | Zstandard | MIT |
+| [lz4_flex](https://crates.io/crates/lz4_flex) | LZ4 | MIT |
+| [brotli](https://crates.io/crates/brotli) | Brotli | BSD-3-Clause and MIT |
+| [tar](https://crates.io/crates/tar) | TAR | MIT or Apache-2.0 |
+| [lzxd](https://crates.io/crates/lzxd) | CAB | MIT or Apache-2.0 |
+| [delharc](https://crates.io/crates/delharc) | LZH | MIT or Apache-2.0 |
+| [crc32fast](https://crates.io/crates/crc32fast), [sha1](https://crates.io/crates/sha1), [sha2](https://crates.io/crates/sha2) | Checksums | MIT or Apache-2.0 |
+| [image](https://crates.io/crates/image) | Picture previews | MIT or Apache-2.0 |
+| [windows](https://crates.io/crates/windows), windows-sys, windows-core, windows-numerics | Windows itself | MIT or Apache-2.0 |
+| [winresource](https://crates.io/crates/winresource) | Icon and version, at build time | MIT |
+| [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) | Icons | MIT |
+
+The libraries these bring in are listed in `Cargo.lock`.
+
+## Building
+
+`cargo build --release` on Windows with the Rust tools from rustup.

@@ -375,7 +375,7 @@ pub fn natural(a: &str, b: &str) -> std::cmp::Ordering {
             (None, _) => return Less,
             (_, None) => return Greater,
             (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
-                let mut num = |it: &mut dyn Iterator<Item = char>| -> String { it.collect::<String>().trim_start_matches('0').to_string() };
+                let num = |it: &mut dyn Iterator<Item = char>| -> String { it.collect::<String>().trim_start_matches('0').to_string() };
                 let m = num(&mut std::iter::from_fn(|| x.next_if(char::is_ascii_digit)));
                 let n = num(&mut std::iter::from_fn(|| y.next_if(char::is_ascii_digit)));
                 let o = m.len().cmp(&n.len()).then_with(|| m.cmp(&n));
