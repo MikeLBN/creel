@@ -138,3 +138,22 @@ pub fn from_wide(b: &[u16]) -> String {
     let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
     String::from_utf16_lossy(&b[..n])
 }
+
+/// Hides a window from the screen while Windows treats it as shown, so that
+/// it can paint before anyone sees it.
+pub fn veil(h: HWND, on: bool) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+    let on = i32::from(on);
+    unsafe {
+        let _ = DwmSetWindowAttribute(h, DWMWA_CLOAK, &on as *const _ as _, 4);
+    }
+}
+
+/// Paints everything in a veiled window, then lets it be seen.
+pub fn unveil(h: HWND) {
+    unsafe {
+        let _ = RedrawWindow(Some(h), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+    }
+    veil(h, false);
+}

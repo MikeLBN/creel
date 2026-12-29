@@ -103,6 +103,10 @@ pub struct App {
     font: Cell<HFONT>,
     pub temp: RefCell<Vec<actions::Lent>>,
     quitting: Cell<bool>,
+    /// Not on the screen yet.
+    veiled: Cell<bool>,
+    /// An archive is about to replace the first folder.
+    pub awaits_archive: Cell<bool>,
 }
 
 static MAIN: AtomicIsize = AtomicIsize::new(0);
@@ -210,6 +214,13 @@ pub fn hand_over(h: HWND, path: &Path) -> bool {
     }
 }
 
+/// Shows the main window now, painted, if it isn't on the screen yet.
+pub fn reveal() {
+    if let Some(a) = app() {
+        a.reveal();
+    }
+}
+
 pub fn create(settings: Settings, visible: bool) -> &'static App {
     theme::refresh(mode(&settings));
     unsafe {
@@ -298,6 +309,8 @@ pub fn create(settings: Settings, visible: bool) -> &'static App {
             font: Cell::new(font),
             temp: RefCell::default(),
             quitting: Cell::new(false),
+            veiled: Cell::new(visible),
+            awaits_archive: Cell::new(false),
         }));
         MAIN.store(hwnd.0 as isize, Relaxed);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, a as *const _ as isize);
@@ -310,6 +323,9 @@ pub fn create(settings: Settings, visible: bool) -> &'static App {
         a.layout();
         if visible {
             let max = a.settings.borrow().on("max", false);
+            // Seen once the first folder is listed and painted, or after a moment at most.
+            veil(hwnd, true);
+            SetTimer(Some(hwnd), 2, 400, None);
             let _ = ShowWindow(hwnd, if max { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
             let _ = SetFocus(Some(list));
         }
@@ -604,6 +620,17 @@ impl App {
         });
     }
 
+    fn reveal(&self) {
+        if !self.veiled.replace(false) {
+            return;
+        }
+        unsafe {
+            let _ = KillTimer(Some(self.h), 2);
+            unveil(self.h);
+            let _ = SetForegroundWindow(self.h);
+        }
+    }
+
     /// Filters and sorts what is listed, and shows it.
     fn arrange(&'static self) {
         let hidden = self.settings.borrow().on("hidden", false);
@@ -631,6 +658,9 @@ impl App {
             t.rows = rows;
         });
         self.show_rows();
+        if !self.awaits_archive.get() || self.loc().archive.is_some() {
+            self.reveal();
+        }
     }
 
     fn show_tab(&'static self) {
@@ -707,6 +737,32 @@ impl App {
         let w = (self.list_area().0.w * s) as i32 - bar - rest;
         if n > 0 {
             send(self.list, LVM_SETCOLUMNWIDTH, 0, w.max((160.0 * s) as i32) as isize);
+        }
+    }
+
+    /// Paints the room under the last row plain. Windows' own look for lists
+    /// draws lines between the columns there.
+    fn clear_rest(&self, dc: Option<HDC>) {
+        let mut q = client(self.list);
+        let head = HWND(send(self.list, LVM_GETHEADER, 0, 0) as _);
+        q.top = client(head).bottom;
+        let n = send(self.list, LVM_GETITEMCOUNT, 0, 0);
+        if n > 0 {
+            let mut last = RECT::default();
+            send(self.list, LVM_GETITEMRECT, n as usize - 1, &mut last as *mut _ as isize);
+            q.top = q.top.max(last.bottom);
+        }
+        if q.top >= q.bottom {
+            return;
+        }
+        unsafe {
+            let own = dc.is_none().then(|| GetDC(Some(self.list)));
+            let dc = dc.or(own).unwrap_or_default();
+            SetDCBrushColor(dc, theme::get().list.gdi());
+            FillRect(dc, &q, HBRUSH(GetStockObject(DC_BRUSH).0));
+            if let Some(dc) = own {
+                ReleaseDC(Some(self.list), dc);
+            }
         }
     }
 
@@ -1324,7 +1380,9 @@ impl App {
                     let a = r(0.0, 0.0, (d.rc.right - d.rc.left) as f32 / s, (d.rc.bottom - d.rc.top) as f32 / s);
                     p.fill(a, if hot { t.hover } else { t.list });
                     p.fill(r(0.0, a.h - 1.0, a.w, 1.0), t.line);
-                    p.fill(r(a.w - 1.0, 6.0, 1.0, a.h - 12.0), t.line);
+                    if hot {
+                        p.fill(r(a.w - 1.0, 6.0, 1.0, a.h - 12.0), t.line);
+                    }
                     let on = sort.0 == *c;
                     let mut q = r(if i == 0 { 14.0 } else { 8.0 }, 0.0, a.w - if i == 0 { 22.0 } else { 16.0 }, a.h - 1.0);
                     if on {
@@ -1825,6 +1883,7 @@ unsafe extern "system" fn list_proc(h: HWND, m: u32, a: WPARAM, b: LPARAM, _: us
         WM_CTLCOLOREDIT => return field_color(HDC(a.0 as _), theme::get().field),
         WM_PAINT => {
             let res = unsafe { DefSubclassProc(h, m, a, b) };
+            app.clear_rest(None);
             let text = app.tabs.try_borrow().ok().and_then(|t| {
                 let t = t.get(app.cur.get())?;
                 if !t.rows.is_empty() || t.loading {
@@ -2012,6 +2071,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT
             }
             WM_TIMER => {
                 let _ = KillTimer(Some(h), a.0);
+                if a.0 == 2 {
+                    app.reveal();
+                }
                 if a.0 == 1 && !app.tabs.borrow().is_empty() {
                     app.preview.show(app);
                 }
@@ -2208,6 +2270,14 @@ unsafe fn notify(app: &'static App, b: LPARAM) -> LRESULT {
                 // Not from inside the list's own handler.
                 let ctrl = down(VK_CONTROL);
                 post(move |a| a.open_row(ctrl, false));
+            }
+        }
+        NM_CUSTOMDRAW => {
+            let d = unsafe { &*(b.0 as *const NMCUSTOMDRAW) };
+            match d.dwDrawStage {
+                CDDS_PREPAINT => return LRESULT(CDRF_NOTIFYPOSTPAINT as isize),
+                CDDS_POSTPAINT => app.clear_rest(Some(d.hdc)),
+                _ => {}
             }
         }
         LVN_BEGINDRAG => actions::drag(app),

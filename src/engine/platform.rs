@@ -22,7 +22,10 @@ pub fn ticks_from_system(t: SystemTime) -> u64 {
 pub fn system_from_ticks(t: u64) -> SystemTime {
     if t >= UNIX_TICKS {
         let d = t - UNIX_TICKS;
-        UNIX_EPOCH + Duration::new(d / 10_000_000, (d % 10_000_000) as u32 * 100)
+        // Windows can't hold dates as late as an archive can claim.
+        UNIX_EPOCH
+            .checked_add(Duration::new(d / 10_000_000, (d % 10_000_000) as u32 * 100))
+            .unwrap_or(UNIX_EPOCH)
     } else {
         let d = UNIX_TICKS - t;
         UNIX_EPOCH

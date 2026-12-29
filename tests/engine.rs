@@ -11,7 +11,10 @@ use std::process::Command;
 struct Dir(PathBuf);
 impl Dir {
     fn new(name: &str) -> Dir {
-        let p = std::env::temp_dir().join(format!("creel-test-{}-{name}", std::process::id()));
+        // Tests run at the same time, and some use the same name.
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("creel-test-{}-{n}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         Dir(p)

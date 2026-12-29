@@ -205,8 +205,11 @@ fn window(owner: HWND, title: &str, ctx: Arc<Ctx>) -> Rc<Dialog> {
         }
         if !shown.get() && t0.elapsed().as_millis() >= 240 {
             shown.set(true);
+            super::app::reveal();
+            veil(d.h, true);
             unsafe {
                 let _ = ShowWindow(d.h, SW_SHOWNOACTIVATE);
+                unveil(d.h);
                 SetTimer(Some(d.h), 1, 100, None);
             }
         }

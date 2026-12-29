@@ -65,6 +65,7 @@ pub fn main() {
         Some(p) => p.parent().map_or(start, Loc::disk),
         None => start,
     };
+    a.awaits_archive.set(first.as_ref().is_some_and(|p| !p.is_dir()));
     a.open_tab(start, true);
     for (i, p) in paths.iter().enumerate() {
         if i > 0 || !p.is_dir() {

@@ -556,8 +556,11 @@ impl Dialog {
     }
 
     pub fn show(&self) {
+        super::app::reveal();
+        veil(self.h, true);
         unsafe {
             let _ = ShowWindow(self.h, SW_SHOWNORMAL);
+            unveil(self.h);
             let _ = SetForegroundWindow(self.h);
         }
     }
