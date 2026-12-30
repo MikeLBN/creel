@@ -6,10 +6,10 @@ use super::icons::{self, Icon};
 use super::model::{self, Col, Loc, Opened, Row, What};
 use super::preview::Preview;
 use super::win::*;
-use super::{actions, shell, theme};
+use super::{actions, net, shell, theme};
 use crate::settings::Settings;
 use creel_engine::extract::size_text;
-use creel_engine::{Archive, Ctx, Entry, Error, Source, extension};
+use creel_engine::{Archive, Ctx, Entry, Source, extension};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -24,9 +24,13 @@ const NAV_H: f32 = 46.0;
 const CMD_H: f32 = 44.0;
 const STATUS_H: f32 = 28.0;
 const ROW_H: f32 = 28.0;
+const SIDE_W: f32 = 184.0;
+/// The line over each half of a split window.
+const CAPTION_H: f32 = 28.0;
 const TOP: f32 = TABS_H + NAV_H + CMD_H;
 
 const ID_LIST: i32 = 1000;
+const ID_LIST2: i32 = 1003;
 const ID_SEARCH: i32 = 1001;
 const ID_ADDRESS: i32 = 1002;
 
@@ -41,6 +45,7 @@ pub enum Cmd {
     Paste,
     Rename,
     Delete,
+    Split,
     Preview,
     More,
 }
@@ -63,6 +68,47 @@ enum Hit {
     ClearSearch,
     Cmd(Cmd),
     Splitter,
+    /// The line between the halves of a split window.
+    Middle,
+    Caption(usize),
+    Star,
+    Side(usize),
+}
+
+/// Where something dragged is over.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Spot {
+    /// Nowhere in particular: opens it.
+    Window,
+    /// A folder in a list, or the list's own folder at -1.
+    List(usize, i32),
+    Tab(usize),
+    Side(usize),
+    /// Becomes a favorite.
+    Pin,
+}
+
+/// One line of the bar on the left.
+enum Side {
+    Head(&'static str),
+    Hint(&'static str),
+    Go { icon: Icon, name: String, path: String, favorite: Option<usize> },
+}
+
+/// A list and the tab it shows. The second one is only seen in a split window.
+struct Pane {
+    list: HWND,
+    tab: Cell<usize>,
+    hot_row: Cell<i32>,
+    drop_row: Cell<i32>,
+    /// Which columns the list has now.
+    shape: Cell<u32>,
+}
+
+/// What is being dragged out of one of our own lists.
+pub struct Dragged {
+    pub from: Loc,
+    pub rows: Vec<Row>,
 }
 
 pub struct Tab {
@@ -83,21 +129,30 @@ pub struct Tab {
 
 pub struct App {
     pub h: HWND,
-    pub list: HWND,
+    panes: [Pane; 2],
+    /// The half in use, to which all commands go.
+    pane: Cell<usize>,
+    split: Cell<bool>,
+    /// Working on the other half for a moment.
+    away: Cell<bool>,
+    /// Folders everyone has: name, path.
+    places: Vec<(Icon, &'static str, String)>,
+    side_scroll: Cell<f32>,
+    pub dragged: RefCell<Option<Dragged>>,
+    /// What was dropped here straight out of an archive.
+    pub dropped: RefCell<Option<Dragged>>,
+    /// The mouse is over this window while dragging.
+    pub home: Cell<bool>,
+    spot: Cell<Option<Spot>>,
     pub search: HWND,
     address: HWND,
     tip: HWND,
     pub preview: Preview,
     pub tabs: RefCell<Vec<Tab>>,
-    pub cur: Cell<usize>,
     pub settings: RefCell<Settings>,
     hot: Cell<Hit>,
     press: Cell<Hit>,
-    hot_row: Cell<i32>,
-    drop_row: Cell<i32>,
     next_id: Cell<u64>,
-    /// Which columns the list has now.
-    shape: Cell<u32>,
     filling: Cell<bool>,
     note: RefCell<String>,
     font: Cell<HFONT>,
@@ -249,7 +304,7 @@ pub fn create(settings: Settings, visible: bool) -> &'static App {
             }
         }
         let font = draw::gdi_font(BODY, s);
-        let list = CreateWindowExW(
+        let list = |id: i32| CreateWindowExW(
             WINDOW_EX_STYLE(0),
             WC_LISTVIEWW,
             w!("Files"),
@@ -263,13 +318,21 @@ pub fn create(settings: Settings, visible: bool) -> &'static App {
             10,
             10,
             Some(hwnd),
-            Some(HMENU(ID_LIST as isize as _)),
+            Some(HMENU(id as isize as _)),
             Some(instance()),
             None,
         )
         .expect("list");
-        send(list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize);
-        send(list, WM_SETFONT, font.0 as usize, 0);
+        let lists = [list(ID_LIST), list(ID_LIST2)];
+        for l in lists {
+            send(l, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize);
+            send(l, WM_SETFONT, font.0 as usize, 0);
+        }
+        let _ = ShowWindow(lists[1], SW_HIDE);
+        let place = |icon, name, id| shell::known_folder(id).map(|p| (icon, name, p.to_string_lossy().into_owned()));
+        let mut places: Vec<_> = [place(icons::DESKTOP, "Desktop", &FOLDERID_Desktop), place(icons::DOWNLOADS, "Downloads", &FOLDERID_Downloads)].into_iter().flatten().collect();
+        places.push((icons::COMPUTER, "This PC", String::new()));
+        places.push((icons::NETWORK, "Network", model::NETWORK.into()));
         let search = edit(hwnd, ID_SEARCH, "", false, font);
         let address = edit(hwnd, ID_ADDRESS, "", false, font);
         let _ = ShowWindow(address, SW_HIDE);
@@ -290,20 +353,25 @@ pub fn create(settings: Settings, visible: bool) -> &'static App {
         .unwrap_or_default();
         let a: &'static App = Box::leak(Box::new(App {
             h: hwnd,
-            list,
+            panes: lists.map(|list| Pane { list, tab: Cell::new(0), hot_row: Cell::new(-1), drop_row: Cell::new(-1), shape: Cell::new(u32::MAX) }),
+            pane: Cell::new(0),
+            split: Cell::new(false),
+            away: Cell::new(false),
+            places,
+            side_scroll: Cell::new(0.0),
+            dragged: RefCell::default(),
+            dropped: RefCell::default(),
+            home: Cell::new(false),
+            spot: Cell::new(None),
             search,
             address,
             tip,
             preview: Preview::new(hwnd),
             tabs: RefCell::new(vec![]),
-            cur: Cell::new(0),
             settings: RefCell::new(settings),
             hot: Cell::new(Hit::None),
             press: Cell::new(Hit::None),
-            hot_row: Cell::new(-1),
-            drop_row: Cell::new(-1),
             next_id: Cell::new(1),
-            shape: Cell::new(u32::MAX),
             filling: Cell::new(false),
             note: RefCell::default(),
             font: Cell::new(font),
@@ -314,7 +382,9 @@ pub fn create(settings: Settings, visible: bool) -> &'static App {
         }));
         MAIN.store(hwnd.0 as isize, Relaxed);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, a as *const _ as isize);
-        let _ = SetWindowSubclass(list, Some(list_proc), 1, 0);
+        for l in lists {
+            let _ = SetWindowSubclass(l, Some(list_proc), 1, 0);
+        }
         a.add_tip();
         a.apply_theme();
         // Makes Windows ask again for the frame, now that we answer.
@@ -327,7 +397,7 @@ pub fn create(settings: Settings, visible: bool) -> &'static App {
             veil(hwnd, true);
             SetTimer(Some(hwnd), 2, 400, None);
             let _ = ShowWindow(hwnd, if max { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
-            let _ = SetFocus(Some(list));
+            let _ = SetFocus(Some(lists[0]));
         }
         a
     }
@@ -369,19 +439,33 @@ pub fn pump() {
     }
 }
 
-const COLS_DISK: &[(Col, &str, i32)] = &[(Col::Name, "Name", 380), (Col::Modified, "Modified", 150), (Col::Kind, "Type", 170), (Col::Size, "Size", 90)];
-const COLS_ARCHIVE: &[(Col, &str, i32)] = &[(Col::Name, "Name", 260), (Col::Modified, "Modified", 150), (Col::Kind, "Type", 120), (Col::Size, "Size", 84), (Col::Packed, "Packed", 84), (Col::Method, "Method", 90)];
-const COLS_FOUND: &[(Col, &str, i32)] = &[(Col::Name, "Name", 260), (Col::Place, "Folder", 200), (Col::Modified, "Modified", 150), (Col::Size, "Size", 84)];
-const COLS_DRIVES: &[(Col, &str, i32)] = &[(Col::Name, "Name", 260), (Col::Kind, "Type", 200), (Col::Size, "Size", 100), (Col::Free, "Free", 100)];
-const SHAPES: [(&str, &[(Col, &str, i32)]); 4] = [("disk", COLS_DISK), ("archive", COLS_ARCHIVE), ("found", COLS_FOUND), ("drives", COLS_DRIVES)];
+/// The last number says how scarce room may get before a column goes.
+type Column = (Col, &'static str, i32, u32);
+const COLS_DISK: &[Column] = &[(Col::Name, "Name", 380, 9), (Col::Modified, "Modified", 150, 1), (Col::Kind, "Type", 170, 0), (Col::Size, "Size", 90, 9)];
+const COLS_ARCHIVE: &[Column] =
+    &[(Col::Name, "Name", 260, 9), (Col::Modified, "Modified", 150, 1), (Col::Kind, "Type", 120, 0), (Col::Size, "Size", 84, 9), (Col::Packed, "Packed", 84, 0), (Col::Method, "Method", 90, 0)];
+const COLS_FOUND: &[Column] = &[(Col::Name, "Name", 260, 9), (Col::Place, "Folder", 200, 1), (Col::Modified, "Modified", 150, 0), (Col::Size, "Size", 84, 9)];
+const COLS_DRIVES: &[Column] = &[(Col::Name, "Name", 260, 9), (Col::Kind, "Type", 200, 0), (Col::Size, "Size", 100, 9), (Col::Free, "Free", 100, 1)];
+const COLS_NET: &[Column] = &[(Col::Name, "Name", 380, 9), (Col::Kind, "Type", 200, 1)];
+const SHAPES: [(&str, &[Column]); 5] = [("disk", COLS_DISK), ("archive", COLS_ARCHIVE), ("found", COLS_FOUND), ("drives", COLS_DRIVES), ("net", COLS_NET)];
 
-fn shape_of(t: &Tab) -> u32 {
-    match (&t.loc.archive, t.loc.path.is_empty(), t.filter.is_empty()) {
+/// The kind of list, and how little room it has: 0, 8 or 16 on top.
+fn shape_of(t: &Tab, width: f32) -> u32 {
+    let kind = match (&t.loc.archive, t.loc.path.is_empty(), t.filter.is_empty()) {
         (Some(_), _, true) => 1,
         (Some(_), _, false) => 2,
         (None, true, _) => 3,
+        _ if t.loc.folder().is_none() => 4,
         _ => 0,
-    }
+    };
+    let full = if kind == 1 { 720.0 } else { 600.0 };
+    kind + if width < 420.0 { 16 } else if width < full { 8 } else { 0 }
+}
+
+/// The columns of a shape, with their number among all of its kind.
+fn columns_of(shape: u32) -> Vec<(usize, Column)> {
+    let all = SHAPES.get(shape as usize & 7).map_or(&[][..], |s| s.1);
+    all.iter().copied().enumerate().filter(|(_, c)| c.3 >= shape >> 3).collect()
 }
 
 fn right_side(c: Col) -> bool {
@@ -391,9 +475,173 @@ fn right_side(c: Col) -> bool {
 impl App {
     // State.
 
+    fn p(&self) -> &Pane {
+        &self.panes[self.pane.get()]
+    }
+
+    /// The list in use.
+    pub fn list(&self) -> HWND {
+        self.p().list
+    }
+
+    /// Number of the tab in use.
+    pub fn cur(&self) -> usize {
+        self.p().tab.get()
+    }
+
+    fn shown(&self) -> std::ops::Range<usize> {
+        0..if self.split.get() { 2 } else { 1 }
+    }
+
+    fn pane_of(&self, h: HWND) -> Option<usize> {
+        self.panes.iter().position(|p| p.list == h)
+    }
+
+    /// Does something as if that half were in use.
+    pub fn on<T>(&self, pane: usize, f: impl FnOnce() -> T) -> T {
+        if pane == self.pane.get() {
+            return f();
+        }
+        let old = (self.pane.replace(pane), self.away.replace(true));
+        let r = f();
+        self.pane.set(old.0);
+        self.away.set(old.1);
+        r
+    }
+
+    /// Puts a half to use: address, search and commands are about it now.
+    fn activate(&'static self, pane: usize) {
+        if self.away.get() || pane == self.pane.get() || !self.split.get() {
+            return;
+        }
+        self.end_address(false);
+        self.pane.set(pane);
+        self.titles();
+        self.selection_changed();
+        for p in &self.panes {
+            redraw(p.list);
+        }
+    }
+
+    /// The folder in the other half, if that's a real one.
+    pub fn across(&self) -> Option<PathBuf> {
+        let other = self.split.get().then(|| 1 - self.pane.get())?;
+        self.on(other, || self.loc().folder())
+    }
+
+    pub fn set_split(&'static self, on: bool, second: Option<Loc>) {
+        if on == self.split.get() || self.tabs.borrow().is_empty() {
+            return;
+        }
+        self.save_selection();
+        if on {
+            let n = self.tabs.borrow().len();
+            let cur = self.cur();
+            let at = if n == 1 || second.is_some() { self.add_tab(second.unwrap_or_else(|| self.loc().outside()), cur + 1) } else { (cur + 1) % n };
+            self.panes[1 - self.pane.get()].tab.set(at);
+        } else if self.pane.get() == 1 {
+            self.panes[0].tab.set(self.cur());
+            self.pane.set(0);
+        }
+        self.split.set(on);
+        self.settings.borrow_mut().set_on("split", on);
+        unsafe {
+            let _ = ShowWindow(self.panes[1].list, if on { SW_SHOW } else { SW_HIDE });
+        }
+        self.layout();
+        for p in self.shown() {
+            self.on(p, || {
+                self.show_tab();
+                self.fill();
+            });
+        }
+        self.focus_list();
+    }
+
+    // Favorites.
+
+    pub fn favorites(&self) -> Vec<String> {
+        self.settings.borrow().text("favorites", "").split('|').filter(|s| !s.is_empty()).map(Into::into).collect()
+    }
+
+    pub fn set_favorites(&self, list: &[String]) {
+        let mut s = self.settings.borrow_mut();
+        // No path can have this sign in it.
+        s.set("favorites", list.join("|"));
+        s.save();
+        drop(s);
+        redraw(self.h);
+    }
+
+    pub fn is_favorite(&self, p: &str) -> bool {
+        self.favorites().iter().any(|f| f.eq_ignore_ascii_case(p))
+    }
+
+    pub fn toggle_favorite(&self, p: &str) {
+        let mut l = self.favorites();
+        let n = l.len();
+        l.retain(|f| !f.eq_ignore_ascii_case(p));
+        if l.len() == n {
+            l.push(p.into());
+        }
+        self.set_favorites(&l);
+    }
+
+    /// The lines of the bar on the left, and where they are.
+    fn side(&self) -> Vec<(R, Side)> {
+        let w = self.side_width();
+        if w == 0.0 {
+            return vec![];
+        }
+        let mut v = vec![Side::Head("Favorites")];
+        for (i, f) in self.favorites().into_iter().enumerate() {
+            let l = Loc { archive: None, path: f.clone() };
+            let icon = match model::unc(&f) {
+                _ if creel_engine::opens_as_archive(&f) => icons::ARCHIVE,
+                Some(p) if p.len() < 3 => icons::NETWORK,
+                _ => icons::FOLDER,
+            };
+            v.push(Side::Go { icon, name: l.title(), path: f, favorite: Some(i) });
+        }
+        if v.len() == 1 {
+            v.push(Side::Hint("Press the star or drag a folder here"));
+        }
+        v.push(Side::Head("Places"));
+        v.extend(self.places.iter().map(|(icon, name, path)| Side::Go { icon, name: name.to_string(), path: path.clone(), favorite: None }));
+        let mut y = TOP + 6.0 - self.side_scroll.get();
+        v.into_iter()
+            .map(|s| {
+                let h = match s {
+                    Side::Hint(_) => 40.0,
+                    _ => 30.0,
+                };
+                y += h;
+                (r(6.0, y - h, w - 12.0, h), s)
+            })
+            .collect()
+    }
+
+    fn side_width(&self) -> f32 {
+        if area(self.h).w >= 840.0 && self.settings.borrow().on("sidebar", true) { SIDE_W } else { 0.0 }
+    }
+
+    fn scroll_side(&self, by: f32) {
+        let Some(end) = self.side().last().map(|s| s.0.bottom() + self.side_scroll.get()) else { return };
+        let most = (end + 6.0 - (area(self.h).h - STATUS_H)).max(0.0);
+        self.side_scroll.set((self.side_scroll.get() + by).clamp(0.0, most));
+        redraw(self.h);
+    }
+
+    /// Opens a line of the bar on the left.
+    fn open_side(&'static self, i: usize, new_tab: bool) {
+        if let Some((_, Side::Go { path, .. })) = self.side().into_iter().nth(i) {
+            self.visit(&path, new_tab);
+        }
+    }
+
     pub fn with<T>(&self, f: impl FnOnce(&mut Tab) -> T) -> T {
         let mut t = self.tabs.borrow_mut();
-        let i = self.cur.get().min(t.len() - 1);
+        let i = self.cur().min(t.len() - 1);
         f(&mut t[i])
     }
 
@@ -406,7 +654,7 @@ impl App {
         let mut out = vec![];
         let mut i = -1isize;
         loop {
-            i = send(self.list, LVM_GETNEXTITEM, i as usize, LVNI_SELECTED as isize);
+            i = send(self.list(), LVM_GETNEXTITEM, i as usize, LVNI_SELECTED as isize);
             if i < 0 {
                 return out;
             }
@@ -425,8 +673,7 @@ impl App {
         if loc.archive.is_some() {
             return vec![];
         }
-        let base = PathBuf::from(&loc.path);
-        self.picked().iter().map(|r| base.join(&r.name)).collect()
+        self.picked().iter().map(|r| loc.child(&r.name)).collect()
     }
 
     pub fn say(&self, s: impl Into<String>) {
@@ -436,12 +683,16 @@ impl App {
 
     // Tabs.
 
-    pub fn open_tab(&'static self, loc: Loc, front: bool) {
+    /// Puts a new tab at this place in the row.
+    fn add_tab(&self, loc: Loc, at: usize) -> usize {
         let id = self.next_id.replace(self.next_id.get() + 1);
-        let sort = (Col::Name, false);
-        self.save_selection();
         let mut tabs = self.tabs.borrow_mut();
-        let at = if tabs.is_empty() { 0 } else { self.cur.get() + 1 };
+        let at = at.min(tabs.len());
+        if !tabs.is_empty() {
+            for p in self.panes.iter().filter(|p| p.tab.get() >= at) {
+                p.tab.set(p.tab.get() + 1);
+            }
+        }
         tabs.insert(
             at,
             Tab {
@@ -449,7 +700,7 @@ impl App {
                 loc,
                 all: vec![],
                 rows: vec![],
-                sort,
+                sort: (Col::Name, false),
                 filter: String::new(),
                 back: vec![],
                 forward: vec![],
@@ -458,11 +709,16 @@ impl App {
                 error: None,
             },
         );
-        let first = tabs.len() == 1;
-        drop(tabs);
+        at
+    }
+
+    pub fn open_tab(&'static self, loc: Loc, front: bool) {
+        self.save_selection();
+        let first = self.tabs.borrow().is_empty();
+        let at = self.add_tab(loc, if first { 0 } else { self.cur() + 1 });
         if front || first {
-            self.cur.set(at);
-            self.fill();
+            self.p().tab.set(at);
+            self.fill_with(!self.veiled.get());
             self.show_tab();
         } else {
             redraw(self.h);
@@ -478,11 +734,15 @@ impl App {
     }
 
     pub fn switch(&'static self, i: usize) {
-        if i == self.cur.get() || i >= self.tabs.borrow().len() {
+        if i == self.cur() || i >= self.tabs.borrow().len() {
             return;
         }
+        if self.split.get() && self.panes[1 - self.pane.get()].tab.get() == i {
+            self.activate(1 - self.pane.get());
+            return self.focus_list();
+        }
         self.save_selection();
-        self.cur.set(i);
+        self.p().tab.set(i);
         self.show_tab();
         if self.with(|t| t.rows.is_empty()) || self.loc().archive.is_none() {
             self.fill();
@@ -490,21 +750,38 @@ impl App {
     }
 
     pub fn close_tab(&'static self, i: usize) {
-        if self.tabs.borrow().len() == 1 {
+        let n = self.tabs.borrow().len();
+        if n == 1 {
             unsafe {
                 let _ = PostMessageW(Some(self.h), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
             return;
         }
+        if n == 2 && self.split.get() {
+            self.set_split(false, None);
+        }
         let gone = self.tabs.borrow_mut().remove(i);
-        let c = self.cur.get();
-        if i < c || c >= self.tabs.borrow().len() {
-            self.cur.set(c.saturating_sub(1));
+        let left = n - 1;
+        // The tab next to it takes its place, unless the other half has that.
+        for (k, p) in self.panes.iter().enumerate() {
+            let c = p.tab.get();
+            if c != i {
+                p.tab.set(c - usize::from(c > i));
+                continue;
+            }
+            let o = self.panes[1 - k].tab.get();
+            let taken = self.split.get().then(|| o - usize::from(o > i && k == 0));
+            let c = c.min(left - 1);
+            p.tab.set((0..left).map(|d| (c + left - d) % left).find(|c| Some(*c) != taken).unwrap_or(0));
         }
         drop(gone);
-        self.show_tab();
-        if i == c && self.with(|t| t.rows.is_empty()) {
-            self.fill();
+        for p in self.shown() {
+            self.on(p, || {
+                self.show_tab();
+                if self.with(|t| t.rows.is_empty()) {
+                    self.fill();
+                }
+            });
         }
     }
 
@@ -529,7 +806,7 @@ impl App {
         if changed {
             self.note.borrow_mut().clear();
         }
-        self.fill();
+        self.fill_with(true);
         self.show_tab();
     }
 
@@ -550,7 +827,7 @@ impl App {
             true
         });
         if ok {
-            self.fill();
+            self.fill_with(true);
             self.show_tab();
         }
     }
@@ -569,9 +846,39 @@ impl App {
         self.fill();
     }
 
+    /// Reads the folders on the screen again.
+    pub fn refresh_shown(&'static self) {
+        if self.tabs.borrow().is_empty() {
+            return;
+        }
+        for p in self.shown() {
+            self.on(p, || {
+                if self.loc().archive.is_none() {
+                    self.refresh();
+                }
+            });
+        }
+    }
+
+    /// Something new is in this folder: shows it where the folder is open.
+    pub fn arrived(&'static self, folder: &Path, names: &[String]) {
+        for p in self.shown() {
+            self.on(p, || match self.loc() {
+                l if l.folder().as_deref() == Some(folder) => self.go(l, names.to_vec()),
+                l if l.archive.is_none() => self.refresh(),
+                _ => {}
+            });
+        }
+    }
+
     /// Lists the current tab's folder again.
     pub fn fill(&'static self) {
-        let (id, loc) = self.with(|t| (t.id, t.loc.clone()));
+        self.fill_with(false);
+    }
+
+    /// With `ask`, a share that wants a password brings up Windows' sign-in.
+    fn fill_with(&'static self, ask: bool) {
+        let (id, loc, busy) = self.with(|t| (t.id, t.loc.clone(), t.loading));
         if loc.archive.is_some() {
             self.with(|t| {
                 t.loading = false;
@@ -580,16 +887,23 @@ impl App {
             self.arrange();
             return;
         }
+        // A computer that doesn't answer is asked once, not again and again.
+        let far = model::unc(&loc.path).is_some();
+        if busy && far && !ask {
+            return;
+        }
         self.with(|t| {
             t.loading = true;
             t.error = None;
         });
         let path = loc.path.clone();
+        let ask = ask.then_some(self.h.0 as isize);
+        let known = if far { self.computers() } else { vec![] };
         std::thread::spawn(move || {
             unsafe {
                 let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
             }
-            let r = if path.is_empty() { Ok(shell::list_drives()) } else { shell::list_folder(Path::new(&path)) };
+            let r = net::list(&path, ask, &known);
             post(move |a| {
                 let mut tabs = a.tabs.borrow_mut();
                 let Some(n) = tabs.iter().position(|t| t.id == id) else { return };
@@ -609,15 +923,37 @@ impl App {
                     }
                 }
                 let unset = t.select.is_empty();
+                let fine = t.error.is_none();
                 drop(tabs);
-                if n == a.cur.get() {
-                    if unset {
-                        a.save_selection();
-                    }
-                    a.arrange();
+                if fine {
+                    a.remember(&path);
+                }
+                for p in a.shown().filter(|p| a.panes[*p].tab.get() == n) {
+                    a.on(p, || {
+                        if unset {
+                            a.save_selection();
+                        }
+                        a.arrange();
+                    });
                 }
             });
         });
+    }
+
+    /// Computers visited before, for the list of the network.
+    fn computers(&self) -> Vec<String> {
+        self.settings.borrow().text("computers", "").split('|').filter(|s| !s.is_empty()).map(Into::into).collect()
+    }
+
+    fn remember(&self, path: &str) {
+        let Some(c) = model::unc(path).and_then(|p| p.first().map(|c| c.to_lowercase())) else { return };
+        let mut l = self.computers();
+        if l.first() != Some(&c) {
+            l.retain(|x| *x != c);
+            l.insert(0, c);
+            l.truncate(20);
+            self.settings.borrow_mut().set("computers", l.join("|"));
+        }
     }
 
     fn reveal(&self) {
@@ -649,7 +985,7 @@ impl App {
                     r.kind = k;
                 }
             }
-            if let Some(p) = t.loc.folder() {
+            if let Some(p) = t.loc.folder().filter(|p| !net::remote(&p.to_string_lossy())) {
                 for r in rows.iter_mut().filter(|r| matches!(extension(&r.name).as_str(), "exe" | "lnk" | "ico")).take(200) {
                     r.icon = shell::own_icon(&p.join(&r.name));
                 }
@@ -664,7 +1000,19 @@ impl App {
     }
 
     fn show_tab(&'static self) {
-        self.end_address(false);
+        if !self.away.get() {
+            self.end_address(false);
+        }
+        self.titles();
+        self.show_rows();
+        redraw(self.h);
+    }
+
+    /// Window title and search field for the tab in use.
+    fn titles(&self) {
+        if self.away.get() {
+            return;
+        }
         let (title, filter) = self.with(|t| (t.loc.title(), t.filter.clone()));
         set_text(self.h, &format!("{title} - Creel"));
         self.filling.set(true);
@@ -672,41 +1020,46 @@ impl App {
             set_text(self.search, &filter);
         }
         self.filling.set(false);
-        self.show_rows();
         redraw(self.h);
     }
 
-    fn columns(&self) -> &'static [(Col, &'static str, i32)] {
-        SHAPES[self.shape.get().min(3) as usize].1
+    fn columns(&self) -> Vec<Col> {
+        columns_of(self.p().shape.get()).into_iter().map(|c| c.1.0).collect()
+    }
+
+    fn shape(&self) -> u32 {
+        let w = self.pane_area(self.pane.get()).1.w;
+        self.with(|t| shape_of(t, w))
     }
 
     fn show_rows(&'static self) {
-        let (shape, n, want) = self.with(|t| (shape_of(t), t.rows.len(), if t.loading { vec![] } else { std::mem::take(&mut t.select) }));
+        let shape = self.shape();
+        let (n, want) = self.with(|t| (t.rows.len(), if t.loading { vec![] } else { std::mem::take(&mut t.select) }));
         self.filling.set(true);
-        if shape != self.shape.get() {
+        if shape != self.p().shape.get() {
             self.save_columns();
-            self.shape.set(shape);
-            send(self.list, WM_SETREDRAW, 0, 0);
-            while send(self.list, LVM_DELETECOLUMN, 0, 0) != 0 {}
+            self.p().shape.set(shape);
+            send(self.list(), WM_SETREDRAW, 0, 0);
+            while send(self.list(), LVM_DELETECOLUMN, 0, 0) != 0 {}
             let s = scale(self.h);
-            let (name, cols) = SHAPES[shape as usize];
-            for (i, (c, label, w)) in cols.iter().enumerate() {
-                let w = self.settings.borrow().num(&format!("col.{name}.{i}"), *w as i64).clamp(30, 2000) as f32;
+            let name = SHAPES[shape as usize & 7].0;
+            for (i, (k, (c, label, w, _))) in columns_of(shape).into_iter().enumerate() {
+                let w = self.settings.borrow().num(&format!("col.{name}.{k}"), w as i64).clamp(30, 2000) as f32;
                 let mut l: Vec<u16> = label.encode_utf16().chain([0]).collect();
                 let c = LVCOLUMNW {
                     mask: LVCF_TEXT | LVCF_WIDTH | LVCF_FMT,
-                    fmt: if right_side(*c) { LVCFMT_RIGHT } else { LVCFMT_LEFT },
+                    fmt: if right_side(c) { LVCFMT_RIGHT } else { LVCFMT_LEFT },
                     cx: (w * s) as i32,
                     pszText: PWSTR(l.as_mut_ptr()),
                     ..Default::default()
                 };
-                send(self.list, LVM_INSERTCOLUMNW, i, &c as *const _ as isize);
+                send(self.list(), LVM_INSERTCOLUMNW, i, &c as *const _ as isize);
             }
             self.fit_columns();
-            send(self.list, WM_SETREDRAW, 1, 0);
+            send(self.list(), WM_SETREDRAW, 1, 0);
         }
         self.select_rows(&[]);
-        send(self.list, LVM_SETITEMCOUNT, n, 0);
+        send(self.list(), LVM_SETITEMCOUNT, n, 0);
         let hits: Vec<usize> = self.with(|t| {
             if want.is_empty() {
                 return vec![];
@@ -716,68 +1069,69 @@ impl App {
         });
         self.select_rows(&hits);
         if let Some(&f) = hits.first() {
-            send(self.list, LVM_ENSUREVISIBLE, f, 0);
+            send(self.list(), LVM_ENSUREVISIBLE, f, 0);
         } else if n > 0 {
             // Something to start from with the arrow keys.
             self.state(0, LVIS_FOCUSED, LVIS_FOCUSED);
-            send(self.list, LVM_ENSUREVISIBLE, 0, 0);
+            send(self.list(), LVM_ENSUREVISIBLE, 0, 0);
         }
         self.filling.set(false);
         self.selection_changed();
-        redraw(self.list);
+        redraw(self.list());
         redraw(self.h);
     }
 
     /// The name column takes the room the others leave.
     fn fit_columns(&self) {
-        let n = SHAPES.get(self.shape.get() as usize).map_or(0, |s| s.1.len());
+        let n = self.columns().len();
         let s = scale(self.h);
         let bar = unsafe { GetSystemMetrics(SM_CXVSCROLL) };
-        let rest: i32 = (1..n).map(|i| send(self.list, LVM_GETCOLUMNWIDTH, i, 0) as i32).sum();
-        let w = (self.list_area().0.w * s) as i32 - bar - rest;
+        let rest: i32 = (1..n).map(|i| send(self.list(), LVM_GETCOLUMNWIDTH, i, 0) as i32).sum();
+        let w = (self.pane_area(self.pane.get()).1.w * s) as i32 - bar - rest;
         if n > 0 {
-            send(self.list, LVM_SETCOLUMNWIDTH, 0, w.max((160.0 * s) as i32) as isize);
+            send(self.list(), LVM_SETCOLUMNWIDTH, 0, w.max((160.0 * s) as i32) as isize);
         }
     }
 
     /// Paints the room under the last row plain. Windows' own look for lists
     /// draws lines between the columns there.
     fn clear_rest(&self, dc: Option<HDC>) {
-        let mut q = client(self.list);
-        let head = HWND(send(self.list, LVM_GETHEADER, 0, 0) as _);
+        let mut q = client(self.list());
+        let head = HWND(send(self.list(), LVM_GETHEADER, 0, 0) as _);
         q.top = client(head).bottom;
-        let n = send(self.list, LVM_GETITEMCOUNT, 0, 0);
+        let n = send(self.list(), LVM_GETITEMCOUNT, 0, 0);
         if n > 0 {
             let mut last = RECT::default();
-            send(self.list, LVM_GETITEMRECT, n as usize - 1, &mut last as *mut _ as isize);
+            send(self.list(), LVM_GETITEMRECT, n as usize - 1, &mut last as *mut _ as isize);
             q.top = q.top.max(last.bottom);
         }
         if q.top >= q.bottom {
             return;
         }
         unsafe {
-            let own = dc.is_none().then(|| GetDC(Some(self.list)));
+            let own = dc.is_none().then(|| GetDC(Some(self.list())));
             let dc = dc.or(own).unwrap_or_default();
             SetDCBrushColor(dc, theme::get().list.gdi());
             FillRect(dc, &q, HBRUSH(GetStockObject(DC_BRUSH).0));
             if let Some(dc) = own {
-                ReleaseDC(Some(self.list), dc);
+                ReleaseDC(Some(self.list()), dc);
             }
         }
     }
 
     fn save_columns(&self) {
-        let Some((name, cols)) = SHAPES.get(self.shape.get() as usize) else { return };
+        let shape = self.p().shape.get();
         let s = scale(self.h);
-        for i in 0..cols.len() {
-            let w = send(self.list, LVM_GETCOLUMNWIDTH, i, 0) as f32 / s;
-            self.settings.borrow_mut().set(&format!("col.{name}.{i}"), w.round() as i64);
+        // The first one only takes what room there is.
+        for (i, (k, _)) in columns_of(shape).into_iter().enumerate().skip(1) {
+            let w = send(self.list(), LVM_GETCOLUMNWIDTH, i, 0) as f32 / s;
+            self.settings.borrow_mut().set(&format!("col.{}.{k}", SHAPES[shape as usize & 7].0), w.round() as i64);
         }
     }
 
     fn state(&self, i: i32, state: LIST_VIEW_ITEM_STATE_FLAGS, mask: LIST_VIEW_ITEM_STATE_FLAGS) {
         let l = LVITEMW { state, stateMask: mask, ..Default::default() };
-        send(self.list, LVM_SETITEMSTATE, i as usize, &l as *const _ as isize);
+        send(self.list(), LVM_SETITEMSTATE, i as usize, &l as *const _ as isize);
     }
 
     pub fn select_rows(&self, rows: &[usize]) {
@@ -789,10 +1143,10 @@ impl App {
     }
 
     fn selection_changed(&'static self) {
-        if self.filling.get() {
+        redraw(self.h);
+        if self.filling.get() || self.away.get() {
             return;
         }
-        redraw(self.h);
         // Waits a moment, so that holding an arrow key stays smooth.
         unsafe {
             SetTimer(Some(self.h), 1, 120, None);
@@ -820,7 +1174,7 @@ impl App {
                 }
             }
             None => {
-                let p = Path::new(&loc.path).join(&row.name);
+                let p = loc.child(&row.name);
                 if row.is_dir() {
                     to(Loc::disk(&p));
                 } else if inside || creel_engine::opens_as_archive(&row.name) || creel_engine::may_be_archive(&row.name) {
@@ -834,18 +1188,27 @@ impl App {
 
     /// Follows a typed address, into archives too.
     pub fn visit(&'static self, text: &str, new_tab: bool) {
-        let text = text.trim().trim_matches('"');
+        let to = |l: Loc| if new_tab { self.open_tab(l, true) } else { self.go(l, vec![]) };
+        let text = model::tidy_address(text);
         if text.is_empty() || text.eq_ignore_ascii_case("this pc") {
-            return self.go(Loc::drives(), vec![]);
+            return to(Loc::drives());
         }
-        let text = actions::expand(text);
+        if text == model::NETWORK || text.eq_ignore_ascii_case("network") {
+            return to(Loc::network());
+        }
+        let text = actions::expand(&text);
+        if model::unc(&text).is_some_and(|p| p.len() == 1) {
+            return to(Loc { archive: None, path: text });
+        }
+        if net::remote(&text) {
+            return self.visit_far(text, new_tab);
+        }
         let mut p = PathBuf::from(&text);
         if text.len() == 2 && text.ends_with(':') {
             p = PathBuf::from(format!("{text}\\"));
         }
         if p.is_dir() {
-            let l = Loc::disk(&p);
-            return if new_tab { self.open_tab(l, true) } else { self.go(l, vec![]) };
+            return to(Loc::disk(&p));
         }
         if p.is_file() {
             return actions::open_archive(self, &p, new_tab, true);
@@ -853,21 +1216,61 @@ impl App {
         problem(self.h, "There is nothing at that address", &text);
     }
 
+    /// The same on another computer, which may take its time to answer.
+    fn visit_far(&'static self, text: String, new_tab: bool) {
+        let (id, from) = self.with(|t| (t.id, t.loc.address()));
+        let h = self.h.0 as isize;
+        self.say(format!("Looking for {text}"));
+        std::thread::spawn(move || {
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+            }
+            let found = net::is_folder(&text, Some(h));
+            post(move |a| {
+                a.say("");
+                // Gone somewhere else meanwhile.
+                let Some(n) = a.tabs.borrow().iter().position(|t| t.id == id && t.loc.address() == from) else { return };
+                let Some(pane) = a.shown().find(|p| a.panes[*p].tab.get() == n) else { return };
+                a.activate(pane);
+                let l = Loc::disk(Path::new(&text));
+                match found {
+                    Ok(true) if new_tab => a.open_tab(l, true),
+                    Ok(true) => a.go(l, vec![]),
+                    Ok(false) => actions::open_archive(a, Path::new(&text), new_tab, true),
+                    Err(e) => problem(a.h, "That address can't be reached", &format!("{text}\n{e}")),
+                }
+            });
+        });
+    }
+
     // Layout and paint.
 
-    fn split(&self) -> f32 {
+    fn preview_width(&self) -> f32 {
         let s = self.settings.borrow();
         if s.on("preview", true) { (s.num("preview.w", 300) as f32).clamp(180.0, 900.0) } else { 0.0 }
     }
 
     fn list_area(&self) -> (R, R) {
         let a = area(self.h);
-        let body = r(0.0, TOP, a.w, (a.h - TOP - STATUS_H).max(0.0));
-        let pw = self.split().min((a.w - 260.0).max(0.0));
+        let left = self.side_width();
+        let body = r(left, TOP, a.w - left, (a.h - TOP - STATUS_H).max(0.0));
+        let pw = self.preview_width().min((body.w - if self.split.get() { 420.0 } else { 260.0 }).max(0.0));
         if pw <= 0.0 {
             return (body, r(a.w, TOP, 0.0, body.h));
         }
-        (r(0.0, TOP, body.w - pw, body.h), r(body.w - pw + 5.0, TOP, pw - 5.0, body.h))
+        (r(left, TOP, body.w - pw, body.h), r(a.w - pw + 5.0, TOP, pw - 5.0, body.h))
+    }
+
+    /// The caption and the list of one half, or the whole.
+    fn pane_area(&self, pane: usize) -> (R, R) {
+        let (b, _) = self.list_area();
+        if !self.split.get() {
+            return (r(b.x, b.y, 0.0, 0.0), b);
+        }
+        let at = self.settings.borrow().num("split.at", 500).clamp(200, 800) as f32 / 1000.0;
+        let w = ((b.w - 5.0) * at).round();
+        let (x, w) = if pane == 0 { (b.x, w) } else { (b.x + w + 5.0, b.w - w - 5.0) };
+        (r(x, b.y, w, CAPTION_H), r(x, b.y + CAPTION_H, w, (b.h - CAPTION_H).max(0.0)))
     }
 
     fn search_frame(&self) -> R {
@@ -881,11 +1284,20 @@ impl App {
         r(156.0, TABS_H + 7.0, s.x - 156.0 - 8.0, 32.0)
     }
 
-    pub fn layout(&self) {
+    pub fn layout(&'static self) {
         let s = scale(self.h);
-        let (l, p) = self.list_area();
-        place(self.list, l, s);
-        self.fit_columns();
+        let (_, p) = self.list_area();
+        for n in self.shown() {
+            self.on(n, || {
+                place(self.list(), self.pane_area(n).1, s);
+                if !self.tabs.borrow().is_empty() && self.p().shape.get() != self.shape() {
+                    self.save_selection();
+                    self.show_rows();
+                }
+                self.fit_columns();
+            });
+        }
+        self.scroll_side(0.0);
         self.preview.place(p, s);
         place_edit(self.search, self.search_frame(), 34.0, 30.0, s);
         place_edit(self.address, self.address_frame(), 12.0, 12.0, s);
@@ -910,7 +1322,7 @@ impl App {
         let widths: Vec<f32> = all.iter().map(|(n, _)| draw::measure(n, BODY, 2000.0).0.min(220.0) + 14.0).collect();
         // Drops steps from the front until the rest fits.
         let mut from = 0;
-        while from + 1 < all.len() && widths[from..].iter().map(|w| w + 16.0).sum::<f32>() > f.w - 34.0 {
+        while from + 1 < all.len() && widths[from..].iter().map(|w| w + 16.0).sum::<f32>() > f.w - 62.0 {
             from += 1;
         }
         let mut x = f.x + 28.0;
@@ -919,12 +1331,17 @@ impl App {
             .enumerate()
             .skip(from)
             .map(|(i, (n, l))| {
-                let w = widths[i].min((f.right() - x - 8.0).max(20.0));
+                let w = widths[i].min((f.right() - x - 36.0).max(20.0));
                 let q = r(x, f.y + 3.0, w, 26.0);
                 x += w + 16.0;
                 (q, n, l, i == last)
             })
             .collect()
+    }
+
+    fn star(&self) -> R {
+        let f = self.address_frame();
+        r(f.right() - 31.0, f.y + 3.0, 28.0, 26.0)
     }
 
     /// The command row: what, icon, label, and whether it works right now.
@@ -964,6 +1381,7 @@ impl App {
             out.push((r(x, y, 38.0, 34.0), c, i, "", on));
             x += 40.0;
         }
+        out.push((r(a.w - 128.0, y, 38.0, 34.0), Cmd::Split, icons::SPLIT, "", true));
         out.push((r(a.w - 88.0, y, 38.0, 34.0), Cmd::Preview, icons::PREVIEW, "", true));
         out.push((r(a.w - 48.0, y, 38.0, 34.0), Cmd::More, icons::MORE, "", true));
         out
@@ -980,7 +1398,7 @@ impl App {
             let t = self.tab_rects();
             for (i, q) in t.iter().enumerate() {
                 if q.has(x, y) {
-                    let close = q.w > 90.0 || i == self.cur.get();
+                    let close = q.w > 90.0 || i == self.cur();
                     return if close && x > q.right() - 30.0 { Hit::CloseTab(i) } else { Hit::Tab(i) };
                 }
             }
@@ -1001,6 +1419,9 @@ impl App {
                 if unsafe { IsWindowVisible(self.address).as_bool() } {
                     return Hit::None;
                 }
+                if self.star().has(x, y) && self.loc().pin().is_some() {
+                    return Hit::Star;
+                }
                 for (i, c) in self.crumb_rects().iter().enumerate() {
                     if c.0.has(x, y) {
                         return Hit::Crumb(i);
@@ -1017,9 +1438,26 @@ impl App {
         if y < TOP {
             return self.commands().iter().find(|c| c.0.has(x, y) && c.4).map_or(Hit::None, |c| Hit::Cmd(c.1));
         }
+        if y >= a.h - STATUS_H {
+            return Hit::None;
+        }
         let (l, p) = self.list_area();
-        if p.w > 0.0 && x >= l.right() && x < p.x && y < a.h - STATUS_H {
+        if p.w > 0.0 && x >= l.right() && x < p.x {
             return Hit::Splitter;
+        }
+        if x < l.x {
+            let i = self.side().iter().position(|s| matches!(s.1, Side::Go { .. }) && s.0.has(x, y));
+            return i.map_or(Hit::None, Hit::Side);
+        }
+        if self.split.get() {
+            for n in self.shown() {
+                if self.pane_area(n).0.has(x, y) {
+                    return Hit::Caption(n);
+                }
+            }
+            if x >= self.pane_area(0).1.right() && x < self.pane_area(1).1.x {
+                return Hit::Middle;
+            }
         }
         Hit::None
     }
@@ -1034,6 +1472,12 @@ impl App {
             Hit::Up => "Up (Alt+Up)".into(),
             Hit::Refresh => "Refresh (F5)".into(),
             Hit::ClearSearch => "Clear the search".into(),
+            Hit::Star if self.loc().pin().is_some_and(|p| self.is_favorite(&p)) => "Remove from favorites (Ctrl+D)".into(),
+            Hit::Star => "Add to favorites (Ctrl+D)".into(),
+            Hit::Side(i) => match self.side().into_iter().nth(i) {
+                Some((_, Side::Go { path, .. })) if path.len() > 2 => path,
+                _ => String::new(),
+            },
             Hit::Cmd(c) => match c {
                 Cmd::Extract => "Extract (Ctrl+E)",
                 Cmd::Compress if self.loc().archive.is_some() => "Add files to this archive",
@@ -1045,6 +1489,7 @@ impl App {
                 Cmd::Paste => "Paste (Ctrl+V)",
                 Cmd::Rename => "Rename (F2)",
                 Cmd::Delete => "Delete (Del)",
+                Cmd::Split => "Two folders side by side (F9)",
                 Cmd::Preview => "Preview (Alt+P)",
                 Cmd::More => "More",
             }
@@ -1096,12 +1541,15 @@ impl App {
             p.fill(r(0.0, 0.0, a.w, TABS_H), t.frame);
             // Tabs.
             let rects = self.tab_rects();
-            let cur = self.cur.get();
+            let cur = self.cur();
             for (i, q) in rects.iter().enumerate() {
                 let tabs = self.tabs.borrow();
                 let tab = &tabs[i];
+                let beside = self.split.get() && i == self.panes[1 - self.pane.get()].tab.get();
                 if i == cur {
                     p.tab(*q, t.surface);
+                } else if beside {
+                    p.tab(*q, t.frame.mix(t.surface, 0.5));
                 } else {
                     if matches!(hot, Hit::Tab(n) | Hit::CloseTab(n) if n == i) {
                         p.round(r(q.x + 2.0, q.y, q.w - 4.0, q.h - 5.0), 6.0, t.frame.mix(t.surface, 0.55));
@@ -1109,11 +1557,10 @@ impl App {
                         p.fill(r(q.right() - 0.5, q.y + 8.0, 1.0, 16.0), t.edge);
                     }
                 }
-                let icon = match (&tab.loc.archive, tab.loc.path.is_empty()) {
-                    (Some(_), _) => icons::ARCHIVE,
-                    (None, true) => icons::COMPUTER,
-                    _ => icons::FOLDER,
-                };
+                if self.spot.get() == Some(Spot::Tab(i)) {
+                    p.outline(r(q.x + 2.0, q.y + 1.0, q.w - 4.0, q.h - 5.0), 6.0, t.accent);
+                }
+                let icon = icon_of(&tab.loc);
                 let ink = if i == cur { t.text } else { t.dim };
                 p.icon(icon, q.x + 10.0, q.y + 8.0, 17.0, if i == cur && tab.loc.archive.is_some() { t.accent } else { ink });
                 let close = q.w > 90.0 || i == cur;
@@ -1171,12 +1618,19 @@ impl App {
             field_frame(p, f, editing && focus == self.address);
             if !editing {
                 let loc = self.loc();
-                let ic = match (&loc.archive, loc.path.is_empty()) {
-                    (Some(_), _) => icons::ARCHIVE,
-                    (None, true) => icons::COMPUTER,
-                    _ => icons::FOLDER_OPEN,
+                let ic = match icon_of(&loc) {
+                    icons::FOLDER => icons::FOLDER_OPEN,
+                    i => i,
                 };
                 p.icon(ic, f.x + 8.0, f.y + 7.5, 17.0, t.dim);
+                if let Some(pin) = loc.pin() {
+                    let q = self.star();
+                    if hot == Hit::Star {
+                        p.round(q, 4.0, t.press);
+                    }
+                    let on = self.is_favorite(&pin);
+                    p.icon(if on { icons::STAR_ON } else { icons::STAR }, q.x + 6.0, q.y + 5.0, 16.0, if on { t.accent } else { t.dim });
+                }
                 p.clip(f.inset(2.0, 2.0), || {
                     for (i, (q, name, _, last)) in self.crumb_rects().into_iter().enumerate() {
                         if hot == Hit::Crumb(i) {
@@ -1211,7 +1665,7 @@ impl App {
                 let h = Hit::Cmd(*c);
                 if hot == h && *on {
                     p.round(*q, 5.0, if press == h { t.press } else { t.hover });
-                } else if *c == Cmd::Preview && preview_on {
+                } else if *c == Cmd::Preview && preview_on || *c == Cmd::Split && self.split.get() {
                     p.round(*q, 5.0, t.press);
                 }
                 let ink = if *on { t.text } else { t.edge };
@@ -1231,6 +1685,30 @@ impl App {
                 let c = if hot == Hit::Splitter || press == Hit::Splitter { t.accent } else { t.line };
                 p.fill(r(l.right() + 2.0, l.y, 1.0, l.h), c);
             }
+            if l.x > 0.0 {
+                p.fill(r(0.0, TOP, l.x, l.h), t.surface);
+                p.fill(r(l.x - 1.0, TOP, 1.0, l.h), t.line);
+                p.clip(r(0.0, TOP, l.x - 1.0, l.h), || self.paint_side(p, hot, press));
+            }
+            if self.split.get() {
+                for n in self.shown() {
+                    let (c, b) = self.pane_area(n);
+                    let on = n == self.pane.get();
+                    p.fill(c, if self.spot.get() == Some(Spot::List(n, -1)) { t.select } else { t.list });
+                    let loc = self.on(n, || self.loc());
+                    let ink = if on { t.text } else { t.dim };
+                    p.icon(icon_of(&loc), c.x + 14.0, c.y + 6.0, 16.0, if on { t.accent } else { t.dim });
+                    p.text(&if loc.pin().is_some() { loc.address() } else { loc.title() }, r(c.x + 38.0, c.y, c.w - 46.0, c.h), SMALL, ink);
+                    if on {
+                        p.fill(r(c.x, c.y, c.w, 2.0), t.accent);
+                    }
+                    if n == 0 {
+                        p.fill(r(b.right(), c.y, 5.0, l.h), t.list);
+                        let c = if hot == Hit::Middle || press == Hit::Middle { t.accent } else { t.line };
+                        p.fill(r(b.right() + 2.0, l.y, 1.0, l.h), c);
+                    }
+                }
+            }
             // Status.
             let q = r(0.0, a.h - STATUS_H, a.w, STATUS_H);
             p.fill(r(0.0, q.y, a.w, 1.0), t.line);
@@ -1239,6 +1717,37 @@ impl App {
             p.text(&right, r(a.w - rw - 14.0, q.y, rw, q.h), SMALL.right(), t.dim);
             p.text(&left, r(14.0, q.y, (a.w - rw - 40.0).max(0.0), q.h), SMALL, t.dim);
         });
+    }
+
+    fn paint_side(&self, p: &Paint, hot: Hit, press: Hit) {
+        let t = theme::get();
+        let here = self.loc().pin().unwrap_or_else(|| self.loc().address());
+        for (i, (q, s)) in self.side().into_iter().enumerate() {
+            match s {
+                Side::Head(n) => p.text(n, r(q.x + 8.0, q.y + 4.0, q.w - 16.0, q.h - 4.0), SMALL, t.dim),
+                Side::Hint(n) => p.text(n, r(q.x + 8.0, q.y + 2.0, q.w - 16.0, q.h - 4.0), SMALL.wrap(), t.faint),
+                Side::Go { icon, name, path, .. } => {
+                    let bar = q.inset(0.0, 1.0);
+                    let on = path.eq_ignore_ascii_case(&here);
+                    if hot == Hit::Side(i) {
+                        p.round(bar, 4.0, if press == hot { t.press } else { t.hover });
+                    } else if on {
+                        p.round(bar, 4.0, t.press);
+                    }
+                    if self.spot.get() == Some(Spot::Side(i)) {
+                        p.outline(bar, 4.0, t.accent);
+                    }
+                    p.icon(icon, q.x + 9.0, q.y + 6.5, 17.0, if on { t.accent } else { t.dim });
+                    p.text(&name, r(q.x + 34.0, q.y, q.w - 40.0, q.h), BODY, t.text);
+                }
+            }
+        }
+        if self.spot.get() == Some(Spot::Pin) {
+            let l = self.side();
+            let end = l.iter().rposition(|s| matches!(s.1, Side::Head(_))).unwrap_or(1);
+            let q = l[0].0;
+            p.outline(r(q.x, q.y, q.w, l[end].0.y - q.y), 6.0, t.accent);
+        }
     }
 
     fn status(&self) -> (String, String) {
@@ -1282,18 +1791,18 @@ impl App {
         let i = d.itemID as usize;
         let t = theme::get();
         let s = scale(self.h);
-        let Some(row) = self.tabs.try_borrow().ok().and_then(|tabs| tabs.get(self.cur.get()).and_then(|t| t.rows.get(i).cloned())) else { return };
+        let Some(row) = self.tabs.try_borrow().ok().and_then(|tabs| tabs.get(self.cur()).and_then(|t| t.rows.get(i).cloned())) else { return };
         let mut q = d.rcItem;
-        let view = client(self.list);
+        let view = client(self.list());
         let left = q.left as f32 / s;
         q.left = 0;
         q.right = q.right.max(view.right);
         let selected = d.itemState.0 & ODS_SELECTED.0 != 0;
         let focused = d.itemState.0 & ODS_FOCUS.0 != 0;
-        let list_focus = unsafe { GetFocus() == self.list };
-        let hot = self.hot_row.get() == i as i32 || self.drop_row.get() == i as i32;
+        let list_focus = unsafe { GetFocus() == self.list() };
+        let hot = self.p().hot_row.get() == i as i32 || self.p().drop_row.get() == i as i32;
         let h = (q.bottom - q.top) as f32 / s;
-        let columns: isize = (0..self.columns().len()).map(|n| send(self.list, LVM_GETCOLUMNWIDTH, n, 0)).sum();
+        let columns: isize = (0..self.columns().len()).map(|n| send(self.list(), LVM_GETCOLUMNWIDTH, n, 0)).sum();
         let w = (view.right as f32 / s).min(left + columns as f32 / s + 4.0);
         let back = if selected {
             if list_focus { t.select } else { t.select.mix(t.list, 0.45) }
@@ -1308,12 +1817,12 @@ impl App {
             if selected || hot {
                 p.round(bar, 4.0, back);
             }
-            if self.drop_row.get() == i as i32 || focused && list_focus && !selected {
+            if self.p().drop_row.get() == i as i32 || focused && list_focus && !selected {
                 p.outline(bar, 4.0, t.accent);
             }
             let mut x = left;
-            for (n, (c, ..)) in self.columns().iter().enumerate() {
-                let cw = send(self.list, LVM_GETCOLUMNWIDTH, n, 0) as f32 / s;
+            for (n, c) in self.columns().iter().enumerate() {
+                let cw = send(self.list(), LVM_GETCOLUMNWIDTH, n, 0) as f32 / s;
                 let text = cell(&row, *c);
                 let cell = if *c == Col::Name { r(x + 38.0, 0.0, cw - 44.0, h) } else { r(x + 8.0, 0.0, cw - 16.0, h) };
                 let ink = if *c == Col::Name { t.text } else { t.dim };
@@ -1337,7 +1846,7 @@ impl App {
             let _ = ImageList_GetIconSize(il, Some(&mut iw), Some(&mut ih));
             let x = ((left + 14.0) * s) as i32;
             let y = q.top + (q.bottom - q.top - ih) / 2;
-            let first = send(self.list, LVM_GETCOLUMNWIDTH, 0, 0) as i32 + d.rcItem.left;
+            let first = send(self.list(), LVM_GETCOLUMNWIDTH, 0, 0) as i32 + d.rcItem.left;
             if x + iw < first {
                 SetBkMode(d.hDC, TRANSPARENT);
                 let style = if row.attrs & 2 != 0 { ILD_TRANSPARENT | ILD_BLEND50 } else { ILD_TRANSPARENT };
@@ -1375,7 +1884,7 @@ impl App {
             }
             CDDS_ITEMPREPAINT => {
                 let i = d.dwItemSpec;
-                let Some((c, label, _)) = self.columns().get(i) else { return CDRF_SKIPDEFAULT as isize };
+                let Some(&(_, (c, label, ..))) = columns_of(self.p().shape.get()).get(i) else { return CDRF_SKIPDEFAULT as isize };
                 let sort = self.with(|t| t.sort);
                 let hot = d.uItemState.0 & (CDIS_HOT.0 | CDIS_SELECTED.0) != 0;
                 draw::into(d.hdc, d.rc, s, |p| {
@@ -1385,15 +1894,15 @@ impl App {
                     if hot {
                         p.fill(r(a.w - 1.0, 6.0, 1.0, a.h - 12.0), t.line);
                     }
-                    let on = sort.0 == *c;
+                    let on = sort.0 == c;
                     let mut q = r(if i == 0 { 14.0 } else { 8.0 }, 0.0, a.w - if i == 0 { 22.0 } else { 16.0 }, a.h - 1.0);
                     if on {
                         q.w -= 16.0;
                         let tw = draw::measure(label, SMALL, 500.0).0;
-                        let x = if right_side(*c) { a.w - 20.0 } else { q.x + tw.min(q.w) + 4.0 };
+                        let x = if right_side(c) { a.w - 20.0 } else { q.x + tw.min(q.w) + 4.0 };
                         p.icon(if sort.1 { icons::CHEVRON_DOWN } else { icons::CHEVRON_UP }, x, (a.h - 13.0) / 2.0, 12.0, t.accent);
                     }
-                    p.text(label, q, if right_side(*c) { SMALL.right() } else { SMALL }, if on { t.text } else { t.dim });
+                    p.text(label, q, if right_side(c) { SMALL.right() } else { SMALL }, if on { t.text } else { t.dim });
                 });
                 CDRF_SKIPDEFAULT as isize
             }
@@ -1404,11 +1913,13 @@ impl App {
     pub fn apply_theme(&self) {
         theme::frame(self.h);
         let t = theme::get();
-        theme::control(self.list);
         theme::control(self.tip);
-        send(self.list, LVM_SETBKCOLOR, 0, t.list.gdi().0 as isize);
-        send(self.list, LVM_SETTEXTBKCOLOR, 0, t.list.gdi().0 as isize);
-        send(self.list, LVM_SETTEXTCOLOR, 0, t.text.gdi().0 as isize);
+        for Pane { list, .. } in &self.panes {
+            theme::control(*list);
+            send(*list, LVM_SETBKCOLOR, 0, t.list.gdi().0 as isize);
+            send(*list, LVM_SETTEXTBKCOLOR, 0, t.list.gdi().0 as isize);
+            send(*list, LVM_SETTEXTCOLOR, 0, t.text.gdi().0 as isize);
+        }
         self.preview.theme();
         unsafe {
             let _ = RedrawWindow(Some(self.h), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE);
@@ -1418,7 +1929,10 @@ impl App {
     pub fn settings_changed(&'static self) {
         theme::refresh(mode(&self.settings.borrow()));
         self.apply_theme();
-        self.refresh();
+        self.layout();
+        for p in self.shown() {
+            self.on(p, || self.refresh());
+        }
     }
 
     // Input.
@@ -1453,7 +1967,7 @@ impl App {
             }
             return true;
         }
-        if focus != self.list {
+        if focus != self.list() {
             // The rename field and the preview text.
             if k == VK_TAB && self.preview.has(focus) {
                 self.focus_list();
@@ -1478,6 +1992,10 @@ impl App {
                     set_text(self.search, "");
                 }
             }
+            VK_TAB if self.split.get() && !shift => {
+                self.activate(1 - self.pane.get());
+                self.focus_list();
+            }
             VK_TAB => {
                 if let Some(h) = self.preview.focusable() {
                     unsafe {
@@ -1492,21 +2010,23 @@ impl App {
 
     fn shortcut(&'static self, k: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -> bool {
         match (k, ctrl, shift, alt) {
-            (VK_F5, ..) => self.refresh(),
+            (VK_F5, ..) => self.click(Hit::Refresh),
+            (VK_F9, ..) => self.command(Cmd::Split),
             (VK_F6, ..) => self.edit_address(),
             (VK_LEFT, _, _, true) => self.step(true),
             (VK_RIGHT, _, _, true) => self.step(false),
             (VK_UP, _, _, true) => self.up(),
             (VK_TAB, true, back, _) => {
                 let n = self.tabs.borrow().len();
-                self.switch((self.cur.get() + if back { n - 1 } else { 1 }) % n);
+                self.switch((self.cur() + if back { n - 1 } else { 1 }) % n);
             }
             _ => match (k.0 as u8, ctrl, shift, alt) {
                 (b'P', false, _, true) => self.command(Cmd::Preview),
+                (b'D', true, _, _) => self.click(Hit::Star),
                 (b'D', false, _, true) | (b'L', true, _, _) => self.edit_address(),
                 (b'T', true, false, _) => self.new_tab(),
                 (b'T', true, true, _) => self.command(Cmd::Test),
-                (b'W', true, _, _) => self.close_tab(self.cur.get()),
+                (b'W', true, _, _) => self.close_tab(self.cur()),
                 (b'E', true, _, _) => self.command(Cmd::Extract),
                 (b'K', true, _, _) => self.command(Cmd::Compress),
                 (b'N', true, true, _) => self.command(Cmd::NewFolder),
@@ -1528,7 +2048,7 @@ impl App {
 
     pub fn focus_list(&self) {
         unsafe {
-            let _ = SetFocus(Some(self.list));
+            let _ = SetFocus(Some(self.list()));
         }
     }
 
@@ -1578,6 +2098,10 @@ impl App {
             Cmd::Paste => actions::paste(self),
             Cmd::Rename => actions::rename(self),
             Cmd::Delete => actions::delete(self, down(VK_SHIFT)),
+            Cmd::Split => {
+                let on = !self.split.get();
+                self.set_split(on, None);
+            }
             Cmd::Preview => {
                 let on = self.settings.borrow().on("preview", true);
                 self.settings.borrow_mut().set_on("preview", !on);
@@ -1603,7 +2127,23 @@ impl App {
             Hit::Back => self.step(true),
             Hit::Forward => self.step(false),
             Hit::Up => self.up(),
-            Hit::Refresh => self.refresh(),
+            Hit::Refresh => {
+                self.save_selection();
+                self.fill_with(true);
+            }
+            Hit::Star => {
+                if let Some(p) = self.loc().pin() {
+                    self.toggle_favorite(&p);
+                }
+            }
+            Hit::Side(i) => {
+                self.open_side(i, down(VK_CONTROL));
+                self.focus_list();
+            }
+            Hit::Caption(n) => {
+                self.activate(n);
+                self.focus_list();
+            }
             Hit::Crumb(i) => {
                 let all = self.crumb_rects();
                 if let Some((_, _, l, last)) = all.get(i) {
@@ -1646,21 +2186,16 @@ impl App {
         }
         let s = scale(self.h);
         let q = w.rcNormalPosition;
-        let last = {
-            let l = self.loc();
-            let mut l = &l;
-            while let Some(a) = &l.archive {
-                l = &a.parent;
-            }
-            l.path.clone()
-        };
+        let folders: Vec<String> = self.shown().map(|p| self.on(p, || self.loc().outside().path)).collect();
         let mut st = self.settings.borrow_mut();
         st.set("x", q.left);
         st.set("y", q.top);
         st.set("w", ((q.right - q.left) as f32 / s).round());
         st.set("h", ((q.bottom - q.top) as f32 / s).round());
         st.set_on("max", unsafe { IsZoomed(self.h).as_bool() });
-        st.set("folder", last);
+        for (k, f) in ["folder", "folder2"].iter().zip(folders) {
+            st.set(k, f);
+        }
         st.save();
     }
 
@@ -1676,36 +2211,101 @@ impl App {
         self.say(format!("Creel {} is out: More, Check for updates", r.version));
     }
 
-    fn drop_at(&self, x: i32, y: i32) -> (bool, i32) {
+    /// What a point of the screen is on, for dropping.
+    fn spot_at(&self, x: i32, y: i32) -> Spot {
         let mut p = POINT { x, y };
         unsafe {
             let _ = ScreenToClient(self.h, &mut p);
         }
         let s = scale(self.h);
-        let (l, _) = self.list_area();
-        if !l.has(p.x as f32 / s, p.y as f32 / s) {
-            return (false, -1);
+        let (fx, fy) = (p.x as f32 / s, p.y as f32 / s);
+        if fy < TABS_H {
+            return self.tab_rects().iter().position(|q| q.has(fx, fy)).map_or(Spot::Window, Spot::Tab);
         }
-        let mut p = POINT { x, y };
+        let (body, _) = self.list_area();
+        if fy < TOP || fy >= body.bottom() {
+            return Spot::Window;
+        }
+        if fx < body.x {
+            let l = self.side();
+            let end = l.iter().rposition(|s| matches!(s.1, Side::Head(_))).unwrap_or(0);
+            return match l.iter().position(|s| s.0.has(fx, fy)) {
+                Some(i) if matches!(l[i].1, Side::Go { .. }) => Spot::Side(i),
+                Some(i) if i < end => Spot::Pin,
+                _ => Spot::Window,
+            };
+        }
+        for n in self.shown() {
+            let (cap, list) = self.pane_area(n);
+            if cap.has(fx, fy) {
+                return Spot::List(n, -1);
+            }
+            if !list.has(fx, fy) {
+                continue;
+            }
+            return self.on(n, || {
+                let mut p = POINT { x, y };
+                unsafe {
+                    let _ = ScreenToClient(self.list(), &mut p);
+                }
+                let i = self.row_at(p);
+                let dir = i >= 0 && self.with(|t| t.rows.get(i as usize).is_some_and(|r| r.is_dir()));
+                Spot::List(n, if dir { i } else { -1 })
+            });
+        }
+        Spot::Window
+    }
+
+    /// Marks what a drop would go into. Staying on a tab brings it up.
+    fn set_spot(&self, s: Option<Spot>) {
+        let old = self.spot.replace(s);
+        if old == s {
+            return;
+        }
+        redraw(self.h);
         unsafe {
-            let _ = ScreenToClient(self.list, &mut p);
+            match s {
+                Some(Spot::Tab(_)) => {
+                    SetTimer(Some(self.h), 3, 600, None);
+                }
+                _ => {
+                    let _ = KillTimer(Some(self.h), 3);
+                }
+            }
         }
-        let i = self.row_at(p);
-        let dir = i >= 0 && self.with(|t| t.rows.get(i as usize).is_some_and(|r| r.is_dir()));
-        (true, if dir { i } else { -1 })
+        for n in self.shown() {
+            let row = match s {
+                Some(Spot::List(p, i)) if p == n => i,
+                _ => -1,
+            };
+            self.on(n, || self.set_drop_row(row));
+        }
+    }
+
+    /// The place a drop on this spot would go to.
+    fn spot_loc(&self, s: Spot) -> Option<Loc> {
+        match s {
+            Spot::Window | Spot::Pin => None,
+            Spot::List(n, row) => Some(self.on(n, || self.target(row))),
+            Spot::Tab(i) => self.tabs.borrow().get(i).map(|t| t.loc.clone()),
+            Spot::Side(i) => match self.side().into_iter().nth(i)?.1 {
+                Side::Go { path, .. } if !creel_engine::opens_as_archive(&path) => Some(Loc { archive: None, path }),
+                _ => None,
+            },
+        }
     }
 
     fn row_at(&self, p: POINT) -> i32 {
         let mut h = LVHITTESTINFO { pt: p, ..Default::default() };
-        send(self.list, LVM_SUBITEMHITTEST, 0, &mut h as *mut _ as isize) as i32
+        send(self.list(), LVM_SUBITEMHITTEST, 0, &mut h as *mut _ as isize) as i32
     }
 
     fn set_drop_row(&self, i: i32) {
-        let old = self.drop_row.replace(i);
+        let old = self.p().drop_row.replace(i);
         if old != i {
             for n in [old, i] {
                 if n >= 0 {
-                    send(self.list, LVM_REDRAWITEMS, n as usize, n as isize);
+                    send(self.list(), LVM_REDRAWITEMS, n as usize, n as isize);
                 }
             }
         }
@@ -1716,7 +2316,7 @@ impl App {
         let r = (row >= 0).then(|| self.with(|t| t.rows.get(row as usize).cloned())).flatten();
         match (r, &loc.archive) {
             (Some(r), Some(a)) => Loc { archive: loc.archive.clone(), path: a.tree.path(r.node) },
-            (Some(r), None) => Loc::disk(&Path::new(&loc.path).join(&r.name)),
+            (Some(r), None) => Loc::disk(&loc.child(&r.name)),
             _ => loc,
         }
     }
@@ -1727,47 +2327,94 @@ impl shell::Target for App {
         if self.tabs.borrow().is_empty() || !unsafe { IsWindowEnabled(self.h).as_bool() } {
             return DROPEFFECT_NONE;
         }
-        let (on_list, row) = self.drop_at(x, y);
-        self.set_drop_row(row);
-        if !on_list {
-            // Anywhere else opens it.
-            return DROPEFFECT_LINK;
-        }
-        let t = self.target(row);
-        match &t.archive {
-            Some(a) if a.info.editable => DROPEFFECT_COPY,
-            Some(_) => DROPEFFECT_NONE,
-            None if t.path.is_empty() => DROPEFFECT_NONE,
-            None if shift && !ctrl => DROPEFFECT_MOVE,
-            None => DROPEFFECT_COPY,
-        }
+        self.home.set(true);
+        let s = self.spot_at(x, y);
+        let own = self.dragged.borrow();
+        let effect = (|| {
+            let own = own.as_ref();
+            let from_archive = own.is_some_and(|d| d.from.archive.is_some());
+            let t = match s {
+                Spot::Window if own.is_none() => return DROPEFFECT_LINK,
+                Spot::Pin if own.is_none_or(|d| !from_archive && d.rows.iter().any(|r| r.is_dir() || creel_engine::opens_as_archive(&r.name))) => return DROPEFFECT_LINK,
+                _ => self.spot_loc(s),
+            };
+            let Some(t) = t else { return DROPEFFECT_NONE };
+            if let Some(d) = own {
+                let itself = d.rows.iter().any(|r| r.is_dir() && d.from.archive.is_none() && d.from.child(&r.name).to_string_lossy() == t.path);
+                let same = match (&d.from.archive, &t.archive) {
+                    (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                    // With Ctrl it makes a second copy in the same folder.
+                    (None, None) => d.from.path.eq_ignore_ascii_case(&t.path) && !ctrl,
+                    _ => false,
+                };
+                if itself || same {
+                    return DROPEFFECT_NONE;
+                }
+            }
+            match &t.archive {
+                Some(a) if a.info.editable => DROPEFFECT_COPY,
+                Some(_) => DROPEFFECT_NONE,
+                None if t.folder().is_none() => DROPEFFECT_NONE,
+                None if shift && !ctrl && !from_archive => DROPEFFECT_MOVE,
+                None => DROPEFFECT_COPY,
+            }
+        })();
+        // A tab is worth staying on even if nothing can be dropped on it.
+        self.set_spot((effect != DROPEFFECT_NONE || matches!(s, Spot::Tab(_))).then_some(s));
+        effect
     }
     fn leave(&self) {
-        self.set_drop_row(-1);
+        self.home.set(false);
+        self.set_spot(None);
     }
     fn drop(&self, x: i32, y: i32, paths: Vec<PathBuf>, effect: DROPEFFECT) {
-        let (on_list, row) = self.drop_at(x, y);
-        let t = self.target(row);
+        let s = self.spot_at(x, y);
+        let t = self.spot_loc(s);
         let mv = effect == DROPEFFECT_MOVE;
-        let key = t.archive.as_ref().map(|a| Arc::as_ptr(&a.archive) as *const () as usize);
-        let path = t.path.clone();
+        let key = t.as_ref().and_then(|t| t.archive.as_ref()).map(|a| Arc::as_ptr(&a.archive) as *const () as usize);
+        let path = t.map(|t| t.path);
+        let mut own = self.dragged.borrow_mut();
+        let from_archive = own.as_ref().is_some_and(|d| d.from.archive.is_some());
+        if from_archive {
+            *self.dropped.borrow_mut() = own.take();
+        }
+        drop(own);
         // Lets the program the files came from go on first.
         post(move |a| {
-            if !on_list {
+            let Some(path) = path else {
+                if s == Spot::Pin {
+                    for p in paths.iter().map(|p| p.to_string_lossy()).filter(|p| !a.is_favorite(p)) {
+                        a.toggle_favorite(&p);
+                    }
+                    return;
+                }
                 for p in paths {
                     a.visit(&p.to_string_lossy(), true);
                 }
                 return;
-            }
-            match key {
-                Some(k) => {
-                    if let Some(o) = a.opened(k) {
-                        actions::add_to(a, &o, &path, paths);
-                    }
-                }
-                None => actions::take(a, &paths, Path::new(&path), mv),
+            };
+            let into = match key.map(|k| a.opened(k)) {
+                Some(None) => return,
+                Some(o) => o,
+                None => None,
+            };
+            let from = a.dropped.take();
+            match (from, into) {
+                (Some(d), into) => actions::pass(a, d, into, &path),
+                (None, Some(o)) => actions::add_to(a, &o, &path, paths),
+                (None, None) => actions::take(a, &paths, Path::new(&path), mv),
             }
         });
+    }
+}
+
+/// The sign for a place, in tabs and captions.
+fn icon_of(l: &Loc) -> Icon {
+    match (&l.archive, l.path.as_str()) {
+        (Some(_), _) => icons::ARCHIVE,
+        (None, "") => icons::COMPUTER,
+        (None, p) if p.starts_with(model::NETWORK) => icons::NETWORK,
+        _ => icons::FOLDER,
     }
 }
 
@@ -1798,7 +2445,9 @@ impl App {
                 t.select = select.clone();
             }
         }
-        self.fill();
+        for p in self.shown() {
+            self.on(p, || self.fill());
+        }
         redraw(self.h);
     }
 }
@@ -1830,14 +2479,14 @@ unsafe extern "system" fn rename_proc(h: HWND, m: u32, a: WPARAM, b: LPARAM, _: 
         && let Some(app) = app()
     {
         let q = unsafe { &mut *(b.0 as *mut WINDOWPOS) };
-        let s = scale(app.list);
-        let i = send(app.list, LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize);
+        let s = scale(app.list());
+        let i = send(app.list(), LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize);
         let mut row = RECT::default();
-        send(app.list, LVM_GETITEMRECT, i.max(0) as usize, &mut row as *mut _ as isize);
+        send(app.list(), LVM_GETITEMRECT, i.max(0) as usize, &mut row as *mut _ as isize);
         let height = (22.0 * s) as i32;
         q.x = row.left + (34.0 * s) as i32;
         q.y = row.top + (row.bottom - row.top - height) / 2;
-        q.cx = (send(app.list, LVM_GETCOLUMNWIDTH, 0, 0) as i32 - (40.0 * s) as i32).max((80.0 * s) as i32);
+        q.cx = (send(app.list(), LVM_GETCOLUMNWIDTH, 0, 0) as i32 - (40.0 * s) as i32).max((80.0 * s) as i32);
         q.cy = height;
         q.flags &= !(SWP_NOMOVE | SWP_NOSIZE);
     }
@@ -1846,6 +2495,17 @@ unsafe extern "system" fn rename_proc(h: HWND, m: u32, a: WPARAM, b: LPARAM, _: 
 
 unsafe extern "system" fn list_proc(h: HWND, m: u32, a: WPARAM, b: LPARAM, _: usize, _: usize) -> LRESULT {
     let Some(app) = app() else { return unsafe { DefSubclassProc(h, m, a, b) } };
+    let Some(pane) = app.pane_of(h) else { return unsafe { DefSubclassProc(h, m, a, b) } };
+    if m == WM_SETFOCUS || m == WM_MBUTTONUP {
+        app.activate(pane);
+    }
+    if m == WM_NOTIFY || m == WM_MOUSEMOVE || m == WM_MOUSELEAVE || m == WM_PAINT {
+        return app.on(pane, || list_message(app, h, m, a, b));
+    }
+    list_message(app, h, m, a, b)
+}
+
+fn list_message(app: &'static App, h: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT {
     match m {
         WM_NOTIFY => {
             let n = unsafe { &*(b.0 as *const NMHDR) };
@@ -1856,7 +2516,7 @@ unsafe extern "system" fn list_proc(h: HWND, m: u32, a: WPARAM, b: LPARAM, _: us
         WM_MOUSEMOVE => {
             let p = POINT { x: lo(b.0), y: hi(b.0) };
             let i = app.row_at(p);
-            let old = app.hot_row.replace(i);
+            let old = app.p().hot_row.replace(i);
             if old != i {
                 track_leave(h);
                 for n in [old, i] {
@@ -1867,7 +2527,7 @@ unsafe extern "system" fn list_proc(h: HWND, m: u32, a: WPARAM, b: LPARAM, _: us
             }
         }
         WM_MOUSELEAVE => {
-            let old = app.hot_row.replace(-1);
+            let old = app.p().hot_row.replace(-1);
             if old >= 0 {
                 send(h, LVM_REDRAWITEMS, old as usize, old as isize);
             }
@@ -1887,12 +2547,14 @@ unsafe extern "system" fn list_proc(h: HWND, m: u32, a: WPARAM, b: LPARAM, _: us
             let res = unsafe { DefSubclassProc(h, m, a, b) };
             app.clear_rest(None);
             let text = app.tabs.try_borrow().ok().and_then(|t| {
-                let t = t.get(app.cur.get())?;
+                let t = t.get(app.cur())?;
                 if !t.rows.is_empty() || t.loading {
                     return None;
                 }
                 Some(match &t.error {
                     Some(e) => e.clone(),
+                    None if t.loc.path == model::NETWORK => "No computers found. Type an address above, such as \\\\server.".into(),
+                    None if t.loc.archive.is_none() && t.loc.folder().is_none() => "This computer shares nothing.".into(),
                     None if !t.filter.is_empty() => format!("Nothing here matches \"{}\".", t.filter),
                     None => "This folder is empty.".into(),
                 })
@@ -2035,7 +2697,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT
                 let q = &*(b.0 as *const RECT);
                 let s = scale(h);
                 let f = draw::gdi_font(BODY, s);
-                for c in [app.list, app.search, app.address] {
+                for c in [app.panes[0].list, app.panes[1].list, app.search, app.address] {
                     send(c, WM_SETFONT, f.0 as usize, 1);
                 }
                 let _ = DeleteObject(app.font.replace(f).into());
@@ -2060,8 +2722,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT
             }
             x if x == WM_APP + 2 => {
                 if IsWindowEnabled(h).as_bool() && !app.tabs.borrow().is_empty() {
-                    if app.loc().archive.is_none() && send(app.list, LVM_GETEDITCONTROL, 0, 0) == 0 {
-                        app.refresh();
+                    if app.panes.iter().all(|p| send(p.list, LVM_GETEDITCONTROL, 0, 0) == 0) {
+                        app.refresh_shown();
                     }
                     actions::check_lent(app);
                 }
@@ -2075,6 +2737,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT
                 let _ = KillTimer(Some(h), a.0);
                 if a.0 == 2 {
                     app.reveal();
+                }
+                if let (3, Some(Spot::Tab(i))) = (a.0, app.spot.get()) {
+                    app.switch(i);
                 }
                 if a.0 == 1 && !app.tabs.borrow().is_empty() {
                     app.preview.show(app);
@@ -2090,6 +2755,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT
                     app.layout();
                     return LRESULT(0);
                 }
+                if app.press.get() == Hit::Middle {
+                    let (b, _) = app.list_area();
+                    app.settings.borrow_mut().set("split.at", ((x - b.x) / b.w * 1000.0).round().clamp(200.0, 800.0));
+                    app.layout();
+                    return LRESULT(0);
+                }
                 let hit = app.hit(x, y);
                 app.set_hot(hit);
                 track_leave(h);
@@ -2101,7 +2772,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT
             }
             WM_SETCURSOR if lo(b.0) as u32 == HTCLIENT => {
                 let c = match app.hot.get() {
-                    Hit::Splitter if a.0 as isize == h.0 as isize => IDC_SIZEWE,
+                    Hit::Splitter | Hit::Middle if a.0 as isize == h.0 as isize => IDC_SIZEWE,
                     Hit::Address if a.0 as isize == h.0 as isize => IDC_IBEAM,
                     _ => return DefWindowProcW(h, m, a, b),
                 };
@@ -2141,7 +2812,24 @@ unsafe extern "system" fn proc(h: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT
                 let s = scale(h);
                 if let Hit::Tab(i) | Hit::CloseTab(i) = app.hit(lo(b.0) as f32 / s, hi(b.0) as f32 / s) {
                     app.close_tab(i);
+                } else if let Hit::Side(i) = app.hit(lo(b.0) as f32 / s, hi(b.0) as f32 / s) {
+                    app.open_side(i, true);
                 }
+                LRESULT(0)
+            }
+            WM_RBUTTONUP => {
+                let s = scale(h);
+                if let Hit::Side(i) = app.hit(lo(b.0) as f32 / s, hi(b.0) as f32 / s)
+                    && let Some((_, Side::Go { path, favorite, .. })) = app.side().into_iter().nth(i)
+                {
+                    let mut p = POINT { x: lo(b.0), y: hi(b.0) };
+                    let _ = ClientToScreen(h, &mut p);
+                    actions::side_menu(app, &path, favorite, p.x, p.y);
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                app.scroll_side((a.0 >> 16) as i16 as f32 / -120.0 * 60.0);
                 LRESULT(0)
             }
             WM_XBUTTONUP => {
@@ -2161,19 +2849,26 @@ unsafe extern "system" fn proc(h: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT
                 LRESULT(0)
             }
             WM_DRAWITEM => {
-                app.paint_row(&*(b.0 as *const DRAWITEMSTRUCT));
+                let d = &*(b.0 as *const DRAWITEMSTRUCT);
+                if let Some(pane) = app.pane_of(d.hwndItem) {
+                    app.on(pane, || app.paint_row(d));
+                }
                 LRESULT(1)
             }
-            WM_NOTIFY => notify(app, b),
-            WM_CONTEXTMENU if a.0 as isize == app.list.0 as isize => {
+            WM_NOTIFY => {
+                let from = (*(b.0 as *const NMHDR)).hwndFrom;
+                app.pane_of(from).map_or(LRESULT(0), |pane| app.on(pane, || notify(app, b)))
+            }
+            WM_CONTEXTMENU if app.pane_of(HWND(a.0 as _)).is_some() => {
+                app.activate(app.pane_of(HWND(a.0 as _)).unwrap_or(0));
                 let (mut x, mut y) = (lo(b.0), hi(b.0));
                 if b.0 == -1 {
                     // From the keyboard: next to the selected row.
-                    let i = send(app.list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize).max(0);
+                    let i = send(app.list(), LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize).max(0);
                     let mut q = RECT::default();
-                    send(app.list, LVM_GETITEMRECT, i as usize, &mut q as *mut _ as isize);
+                    send(app.list(), LVM_GETITEMRECT, i as usize, &mut q as *mut _ as isize);
                     let mut p = POINT { x: q.left + 40, y: q.bottom };
-                    let _ = ClientToScreen(app.list, &mut p);
+                    let _ = ClientToScreen(app.list(), &mut p);
                     (x, y) = (p.x, p.y);
                 }
                 actions::list_menu(app, x, y);
@@ -2225,19 +2920,19 @@ unsafe extern "system" fn proc(h: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT
 
 unsafe fn notify(app: &'static App, b: LPARAM) -> LRESULT {
     let n = unsafe { &*(b.0 as *const NMHDR) };
-    if n.hwndFrom != app.list || app.tabs.try_borrow().map_or(true, |t| t.is_empty()) {
+    if n.hwndFrom != app.list() || app.tabs.try_borrow().map_or(true, |t| t.is_empty()) {
         return LRESULT(0);
     }
     match n.code {
         LVN_GETDISPINFOW => {
             let d = unsafe { &mut *(b.0 as *mut NMLVDISPINFOW) };
             if d.item.mask.contains(LVIF_TEXT) && d.item.cchTextMax > 0 {
-                let c = app.columns().get(d.item.iSubItem as usize).map(|c| c.0);
+                let c = app.columns().get(d.item.iSubItem as usize).copied();
                 let s = app
                     .tabs
                     .try_borrow()
                     .ok()
-                    .and_then(|t| Some(cell(t.get(app.cur.get())?.rows.get(d.item.iItem as usize)?, c?)))
+                    .and_then(|t| Some(cell(t.get(app.cur())?.rows.get(d.item.iItem as usize)?, c?)))
                     .unwrap_or_default();
                 let w: Vec<u16> = s.encode_utf16().take(d.item.cchTextMax as usize - 1).chain([0]).collect();
                 unsafe { std::ptr::copy_nonoverlapping(w.as_ptr(), d.item.pszText.0, w.len()) };
@@ -2258,7 +2953,7 @@ unsafe fn notify(app: &'static App, b: LPARAM) -> LRESULT {
         LVN_ITEMCHANGED | LVN_ODSTATECHANGED => app.selection_changed(),
         LVN_COLUMNCLICK => {
             let c = unsafe { &*(b.0 as *const NMLISTVIEW) }.iSubItem as usize;
-            if let Some((c, ..)) = app.columns().get(c) {
+            if let Some(c) = app.columns().get(c) {
                 app.save_selection();
                 app.with(|t| {
                     let big_first = matches!(c, Col::Size | Col::Packed | Col::Modified | Col::Free);
@@ -2282,9 +2977,16 @@ unsafe fn notify(app: &'static App, b: LPARAM) -> LRESULT {
                 _ => {}
             }
         }
-        LVN_BEGINDRAG => actions::drag(app),
+        // Not from inside the list's own handler: tabs may change meanwhile.
+        LVN_BEGINDRAG => {
+            let pane = app.pane.get();
+            post(move |a| {
+                a.activate(pane);
+                actions::drag(a)
+            });
+        }
         LVN_BEGINLABELEDITW => {
-            let e = HWND(send(app.list, LVM_GETEDITCONTROL, 0, 0) as _);
+            let e = HWND(send(app.list(), LVM_GETEDITCONTROL, 0, 0) as _);
             unsafe {
                 let _ = SetWindowSubclass(e, Some(rename_proc), 1, 0);
             }
@@ -2295,7 +2997,8 @@ unsafe fn notify(app: &'static App, b: LPARAM) -> LRESULT {
             if !d.item.pszText.is_null() {
                 let s = unsafe { d.item.pszText.to_string() }.unwrap_or_default();
                 let i = d.item.iItem as usize;
-                post(move |a| actions::end_rename(a, i, &s));
+                let pane = app.pane.get();
+                post(move |a| a.on(pane, || actions::end_rename(a, i, &s)));
             }
             return LRESULT(0);
         }

@@ -1,10 +1,11 @@
 //! What the commands do.
 
-use super::app::{App, Cmd, Loaded, load};
+use super::app::{App, Cmd, Dragged, Loaded, load};
 use super::controls::{Menu, Tone, message, problem};
 use super::job::{self, Worker};
 use super::model::{Loc, Opened, Row};
 use super::shell::{self, FileOp};
+use super::shell::Target;
 use super::win::*;
 use super::{dialogs, icons, update as updates};
 use creel_engine::create::{self, Item};
@@ -202,12 +203,12 @@ struct Take {
 }
 
 impl Take {
-    fn rows(app: &App, a: &Rc<Opened>, rows: &[Row]) -> Take {
+    fn rows(app: &App, a: &Rc<Opened>, rows: &[Row], base: &str) -> Take {
         let mut want = vec![false; a.entries.len()];
         let nodes: Vec<usize> = rows.iter().map(|r| r.node).collect();
         a.tree.mark(&nodes, &mut want);
         // Files found by a search keep their folders only below this one.
-        Take { base: app.loc().path, ..Take::all(app, a, want) }
+        Take { base: base.into(), ..Take::all(app, a, want) }
     }
 
     fn all(app: &App, a: &Rc<Opened>, want: Vec<bool>) -> Take {
@@ -250,7 +251,7 @@ impl Take {
 /// Opens a file of the archive in its own program.
 pub fn open_lent(app: &'static App, a: &Rc<Opened>, row: &Row) {
     let Ok(dir) = temp_dir() else { return problem(app.h, "The file couldn't be opened", "Windows' temporary folder can't be written to.") };
-    let take = Take::rows(app, a, std::slice::from_ref(row));
+    let take = Take::rows(app, a, std::slice::from_ref(row), &app.loc().path);
     let d2 = dir.clone();
     let r = job::wait(app, &format!("Opening {}", row.name), move |w| take.run(w, &d2, Overwrite::Rename, false));
     let entry = a.tree.path(row.node);
@@ -434,7 +435,7 @@ impl Many {
 }
 
 /// Tells how an extraction went. Quiet when all is well.
-pub fn extracted(app: &App, r: Option<Result<(Report, Option<PathBuf>)>>, open: bool) {
+pub fn extracted(app: &'static App, r: Option<Result<(Report, Option<PathBuf>)>>, open: bool) {
     match r {
         Some(Ok((rep, dest))) => {
             let mut s = format!("Extracted {}", counted(rep.files, "file", "files"));
@@ -445,6 +446,7 @@ pub fn extracted(app: &App, r: Option<Result<(Report, Option<PathBuf>)>>, open: 
             if !rep.problems.is_empty() {
                 dialogs::report(owner(app), &counted(rep.problems.len(), "item didn't come out as stored", "items didn't come out as stored"), &format!("{s}."), &rep.problems, false);
             }
+            app.refresh_shown();
             if open && let Some(d) = dest {
                 shell::launch(app.h, &d.to_string_lossy(), PCWSTR::null(), None);
             }
@@ -458,21 +460,17 @@ pub fn owner(app: &App) -> HWND {
     if unsafe { IsWindowVisible(app.h).as_bool() } { app.h } else { HWND::default() }
 }
 
-fn start_folder(loc: &Loc) -> PathBuf {
-    let mut l = loc;
-    while let Some(a) = &l.archive {
-        l = &a.parent;
-    }
-    if l.path.is_empty() {
-        return shell::known_folder(&FOLDERID_Downloads).unwrap_or_else(|| "C:\\".into());
-    }
-    PathBuf::from(&l.path)
+/// Where an extraction goes unless told otherwise: to the other half of a
+/// split window, or next to the archive.
+fn start_folder(app: &App, loc: &Loc) -> PathBuf {
+    let next = || loc.outside().folder().or_else(|| shell::known_folder(&FOLDERID_Downloads));
+    app.across().or_else(next).unwrap_or_else(|| "C:\\".into())
 }
 
 pub fn extract(app: &'static App) {
     let loc = app.loc();
     let rows = app.picked();
-    let start = start_folder(&loc);
+    let start = start_folder(app, &loc);
     let Some(a) = &loc.archive else {
         return extract_files(app, app.picked_paths(), &start);
     };
@@ -480,7 +478,7 @@ pub fn extract(app: &'static App) {
         (a.name.clone(), Take::all(app, a, vec![true; a.entries.len()]))
     } else {
         let what = if let [r] = &rows[..] { r.name.clone() } else { counted(rows.len(), "item", "items") };
-        (what, Take::rows(app, a, &rows))
+        (what, Take::rows(app, a, &rows, &loc.path))
     };
     let own = rows.is_empty().then(|| folder_name(Path::new(&a.name)));
     let Some(c) = dialogs::extract(app, app.h, &what, &start, own.as_deref()) else { return };
@@ -520,15 +518,8 @@ pub fn extract_to(app: &'static App, list: Vec<PathBuf>, to: Into, over: Overwri
     let many = Many { list, mark };
     job::run(app, &title, move |w| many.run(w, &to, over, keep), move |app, r| {
         extracted(app, r, open);
-        app_refresh(app);
         after(app);
     });
-}
-
-fn app_refresh(app: &'static App) {
-    if !app.tabs.borrow().is_empty() && app.loc().archive.is_none() {
-        app.refresh();
-    }
 }
 
 /// Ends the program when it was only started for one job.
@@ -559,7 +550,7 @@ pub fn test(app: &'static App) {
     }
     if let Some(a) = &loc.archive {
         let rows = app.picked();
-        let t = if rows.is_empty() { Take::all(app, a, vec![true; a.entries.len()]) } else { Take::rows(app, a, &rows) };
+        let t = if rows.is_empty() { Take::all(app, a, vec![true; a.entries.len()]) } else { Take::rows(app, a, &rows, &loc.path) };
         job::run(
             app,
             &format!("Testing {}", a.name),
@@ -799,7 +790,7 @@ pub fn delete(app: &'static App, forever: bool) {
         return;
     }
     let Some(a) = &loc.archive else {
-        if loc.path.is_empty() {
+        if loc.folder().is_none() {
             return;
         }
         let _ = shell::file_op(app.h, FileOp::Delete(&app.picked_paths(), forever));
@@ -834,7 +825,7 @@ pub fn delete(app: &'static App, forever: bool) {
 pub fn rename(app: &'static App) {
     if let [i] = app.selected()[..] {
         app.focus_list();
-        send(app.list, LVM_EDITLABELW, i, 0);
+        send(app.list(), LVM_EDITLABELW, i, 0);
     }
 }
 
@@ -844,7 +835,7 @@ pub fn begin_rename(app: &App, e: HWND) -> bool {
     let loc = app.loc();
     let ok = match &loc.archive {
         Some(a) => a.info.editable,
-        None => !loc.path.is_empty(),
+        None => loc.folder().is_some(),
     };
     let rows = app.picked();
     let [r] = &rows[..] else { return false };
@@ -898,8 +889,8 @@ pub fn end_rename(app: &'static App, i: usize, name: &str) {
 
 /// Unpacks the selected rows for another program. The names come back in
 /// the order of the rows.
-fn lend(app: &'static App, a: &Rc<Opened>, rows: &[Row], dir: &Path, title: &str) -> bool {
-    let take = Take::rows(app, a, rows);
+fn lend(app: &'static App, a: &Rc<Opened>, rows: &[Row], base: &str, dir: &Path, title: &str) -> bool {
+    let take = Take::rows(app, a, rows, base);
     let d = dir.to_path_buf();
     match job::wait(app, title, move |w| take.run(w, &d, Overwrite::Rename, false)) {
         Some(Ok(r)) if r.problems.is_empty() => true,
@@ -932,12 +923,12 @@ pub fn copy(app: &'static App, cut: bool) {
         return;
     }
     let paths = match &loc.archive {
-        None if loc.path.is_empty() => return,
+        None if loc.folder().is_none() => return,
         None => app.picked_paths(),
         Some(_) if cut => return,
         Some(a) => {
             let Ok(dir) = temp_dir() else { return };
-            if !lend(app, a, &rows, &dir, "Copying from the archive") {
+            if !lend(app, a, &rows, &loc.path, &dir, "Copying from the archive") {
                 let _ = std::fs::remove_dir_all(&dir);
                 return;
             }
@@ -964,15 +955,12 @@ pub fn paste(app: &'static App) {
 
 /// Copies or moves files into a folder on disk.
 pub fn take(app: &'static App, list: &[PathBuf], to: &Path, mv: bool) {
-    let names = list.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
+    let names: Vec<String> = list.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
     let r = shell::file_op(app.h, if mv { FileOp::Move(list, to) } else { FileOp::Copy(list, to) });
     if let Err(e) = r {
         problem(app.h, "The files couldn't be copied", &e.message());
     }
-    let l = app.loc();
-    if l.folder().as_deref() == Some(to) {
-        app.go(l, names);
-    }
+    app.arrived(to, &names);
 }
 
 pub fn drag(app: &'static App) {
@@ -981,22 +969,81 @@ pub fn drag(app: &'static App) {
     if rows.is_empty() {
         return;
     }
-    let Some(a) = &loc.archive else {
-        if !loc.path.is_empty() {
-            let e = shell::drag(app.picked_paths(), DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, Box::new(|| true));
-            if e != Default::default() {
-                app.refresh();
-            }
+    app.home.set(false);
+    app.dragged.replace(Some(Dragged { from: loc.clone(), rows: rows.clone() }));
+    if let Some(a) = &loc.archive {
+        let Ok(dir) = temp_dir() else { return };
+        let paths = lent_paths(&dir, &rows, &loc.path);
+        let (a2, d2, base) = (a.clone(), dir.clone(), loc.path.clone());
+        // Our own window unpacks to the right place by itself. For others,
+        // moving out of the temporary folder saves copying the data twice.
+        let ready = move || app.home.get() || lend(app, &a2, &rows, &base, &d2, "Extracting");
+        shell::drag(paths, DROPEFFECT_COPY | DROPEFFECT_MOVE, Box::new(ready));
+        let _ = std::fs::remove_dir_all(&dir);
+    } else {
+        let link = DROPEFFECT_LINK;
+        // Computers and shares can only become favorites.
+        let what = if loc.folder().is_some() { DROPEFFECT_COPY | DROPEFFECT_MOVE | link } else { link };
+        shell::drag(rows.iter().map(|r| loc.child(&r.name)).collect(), what, Box::new(|| true));
+    }
+    app.dragged.take();
+    app.leave();
+    app.refresh_shown();
+}
+
+/// Files dropped in this window straight out of one of its archives: into a
+/// folder, or into another archive.
+pub fn pass(app: &'static App, d: Dragged, into: Option<Rc<Opened>>, path: &str) {
+    let Dragged { from, rows } = d;
+    let Some(a) = &from.archive else { return };
+    if let Some(o) = into {
+        let Ok(dir) = temp_dir() else { return };
+        if lend(app, a, &rows, &from.path, &dir, "Extracting") {
+            add_to(app, &o, path, lent_paths(&dir, &rows, &from.path));
         }
+        // Read by the work that adds it, so it stays until the program closes.
+        app.temp.borrow_mut().push(Lent { file: dir.join("-"), dir, stamp: None, archive: 0, entry: String::new(), editable: false });
         return;
-    };
-    let Ok(dir) = temp_dir() else { return };
-    let paths = lent_paths(&dir, &rows, &loc.path);
-    let (a2, d2) = (a.clone(), dir.clone());
-    // Moving out of the temporary folder saves copying the data twice.
-    shell::drag(paths, DROPEFFECT_COPY | DROPEFFECT_MOVE, Box::new(move || lend(app, &a2, &rows, &d2, "Extracting")));
-    let _ = std::fs::remove_dir_all(&dir);
-    app_refresh(app);
+    }
+    let take = Take::rows(app, a, &rows, &from.path);
+    let what = if let [r] = &rows[..] { r.name.clone() } else { counted(rows.len(), "item", "items") };
+    let dest = PathBuf::from(path);
+    let names: Vec<String> = rows.iter().map(|r| extract::safe_name(&r.name)).collect();
+    job::run(
+        app,
+        &format!("Extracting {what}"),
+        move |w| take.run(w, &dest, Overwrite::Ask, false).map(|r| (r, dest.clone())),
+        move |app, r| {
+            if let Some(Ok((_, d))) = &r {
+                app.arrived(d, &names);
+            }
+            extracted(app, r.map(|r| r.map(|(r, d)| (r, Some(d)))), false);
+        },
+    );
+}
+
+/// The menu on a line of the bar on the left.
+pub fn side_menu(app: &'static App, path: &str, favorite: Option<usize>, x: i32, y: i32) {
+    let m = Menu::new();
+    m.item(1, "Open", true).default_item(1).item(2, "Open in a new tab", true);
+    let mut l = app.favorites();
+    if let Some(i) = favorite {
+        m.line().item(3, "Move up", i > 0).item(4, "Move down", i + 1 < l.len()).item(5, "Remove from favorites", true);
+    }
+    match (m.show(app.h, x, y), favorite) {
+        (1, _) => app.visit(path, false),
+        (2, _) => app.visit(path, true),
+        (3, Some(i)) => {
+            l.swap(i, i - 1);
+            app.set_favorites(&l);
+        }
+        (4, Some(i)) => {
+            l.swap(i, i + 1);
+            app.set_favorites(&l);
+        }
+        (5, Some(_)) => app.toggle_favorite(path),
+        _ => {}
+    }
 }
 
 pub fn copy_path(app: &App) {
@@ -1107,6 +1154,7 @@ pub fn more_menu(app: &'static App, x: i32, y: i32) {
         .item(4, "Properties\tAlt+Enter", true)
         .line()
         .check(5, "Show hidden files", app.settings.borrow().on("hidden", false))
+        .check(9, "Favorites on the left", app.settings.borrow().on("sidebar", true))
         .line()
         .item(6, "Settings...", true)
         .item(7, "Check for updates...", true)
@@ -1123,7 +1171,12 @@ pub fn more_menu(app: &'static App, x: i32, y: i32) {
         5 => {
             let on = app.settings.borrow().on("hidden", false);
             app.settings.borrow_mut().set_on("hidden", !on);
-            app.refresh();
+            app.refresh_shown();
+        }
+        9 => {
+            let on = app.settings.borrow().on("sidebar", true);
+            app.settings.borrow_mut().set_on("sidebar", !on);
+            app.layout();
         }
         6 => dialogs::settings(app),
         7 => updates::check(app),
@@ -1143,6 +1196,13 @@ pub fn list_menu(app: &'static App, x: i32, y: i32) {
     let can = disk || edit;
     let archives = disk && some && rows.iter().all(|r| !r.is_dir() && creel_engine::opens_as_archive(&r.name));
     let file = one && !rows[0].is_dir();
+    let can_copy = disk || inside;
+    // A folder, a share, a computer or an archive can be kept at hand.
+    let pin = match &rows[..] {
+        [r] if !inside && r.name.len() > 1 && (r.is_dir() || archives) => Some(loc.child(&r.name).to_string_lossy().into_owned()),
+        [] => loc.pin(),
+        _ => None,
+    };
     let m = Menu::new();
     if some {
         m.item(1, "Open\tEnter", one || archives).default_item(1);
@@ -1174,7 +1234,7 @@ pub fn list_menu(app: &'static App, x: i32, y: i32) {
         m.item(15, "Compress...\tCtrl+K", true);
         m.line();
     }
-    if some && !loc.path.is_empty() || inside && some {
+    if some && can_copy {
         if disk {
             m.item(20, "Cut\tCtrl+X", true);
         }
@@ -1194,6 +1254,9 @@ pub fn list_menu(app: &'static App, x: i32, y: i32) {
         if file {
             m.item(28, "Checksums...", true);
         }
+    }
+    if let Some(p) = &pin {
+        m.item(31, if app.is_favorite(p) { "Remove from favorites" } else { "Add to favorites" }, true);
     }
     m.item(29, "Copy path\tCtrl+Shift+C", true);
     m.item(30, "Properties\tAlt+Enter", true);
@@ -1228,6 +1291,11 @@ pub fn list_menu(app: &'static App, x: i32, y: i32) {
         28 => checksums(app),
         29 => copy_path(app),
         30 => properties(app),
+        31 => {
+            if let Some(p) = pin {
+                app.toggle_favorite(&p);
+            }
+        }
         _ => {}
     }
 }

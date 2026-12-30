@@ -153,8 +153,26 @@ impl Loc {
     pub fn drives() -> Loc {
         Loc { archive: None, path: String::new() }
     }
+    /// The list of computers on the network.
+    pub fn network() -> Loc {
+        Loc { archive: None, path: NETWORK.into() }
+    }
+    /// The folder on disk or on a share. The lists of drives, computers and
+    /// shares are none.
     pub fn folder(&self) -> Option<PathBuf> {
-        (self.archive.is_none() && !self.path.is_empty()).then(|| PathBuf::from(&self.path))
+        let real = !self.path.is_empty() && unc(&self.path).is_none_or(|p| p.len() > 1);
+        (self.archive.is_none() && real).then(|| PathBuf::from(&self.path))
+    }
+    /// Where a row of this list leads.
+    pub fn child(&self, name: &str) -> PathBuf {
+        if self.path == NETWORK { name.into() } else { Path::new(&self.path).join(name) }
+    }
+    /// What this is as a favorite: a folder, a computer, or an archive on disk.
+    pub fn pin(&self) -> Option<String> {
+        match &self.archive {
+            Some(a) => a.source.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            None => (!self.path.is_empty() && self.path != NETWORK).then(|| self.path.clone()),
+        }
     }
     pub fn same(&self, o: &Loc) -> bool {
         self.path == o.path
@@ -163,6 +181,11 @@ impl Loc {
                 (Some(a), Some(b)) => Rc::ptr_eq(a, b),
                 _ => false,
             }
+    }
+
+    /// The folder or list that this, or the archive around it, is in.
+    pub fn outside(&self) -> Loc {
+        self.archive.as_ref().map_or_else(|| self.clone(), |a| a.parent.outside())
     }
 
     /// The folder above, and the name to select there.
@@ -177,6 +200,13 @@ impl Loc {
         if self.path.is_empty() {
             return None;
         }
+        if let Some(p) = unc(&self.path) {
+            return Some(match p[..] {
+                [] => (Loc::drives(), String::new()),
+                [_] => (Loc::network(), self.path.clone()),
+                [ref up @ .., last] => (Loc { archive: None, path: format!("{NETWORK}{}", up.join("\\")) }, last.into()),
+            });
+        }
         let p = Path::new(&self.path);
         match p.parent() {
             Some(q) if !q.as_os_str().is_empty() => {
@@ -190,6 +220,7 @@ impl Loc {
         match &self.archive {
             Some(a) => a.name.clone(),
             None if self.path.is_empty() => "This PC".into(),
+            None if self.path.starts_with(NETWORK) => unc(&self.path).and_then(|p| p.last().copied()).unwrap_or("Network").into(),
             None => match Path::new(&self.path).file_name() {
                 Some(n) => n.to_string_lossy().into_owned(),
                 None => self.path.trim_end_matches('\\').into(),
@@ -211,6 +242,11 @@ impl Loc {
                 p.push_str(part);
                 out.push((part.into(), Loc { archive: self.archive.clone(), path: p.clone() }));
             }
+            return out;
+        }
+        if let Some(p) = unc(&self.path) {
+            out = vec![("Network".to_string(), Loc::network())];
+            out.extend((1..=p.len()).map(|n| (p[n - 1].to_string(), Loc { archive: None, path: format!("{NETWORK}{}", p[..n].join("\\")) })));
             return out;
         }
         out = vec![("This PC".to_string(), Loc::drives())];
@@ -245,6 +281,26 @@ impl Loc {
             }
         }
     }
+}
+
+pub const NETWORK: &str = "\\\\";
+
+/// The steps of a network address: computer, share, folders.
+pub fn unc(path: &str) -> Option<Vec<&str>> {
+    let p = path.strip_prefix(NETWORK).filter(|p| !p.starts_with(['?', '.']))?;
+    Some(p.split('\\').filter(|s| !s.is_empty()).collect())
+}
+
+/// An address as it may be typed or pasted, in the form Windows takes.
+pub fn tidy_address(s: &str) -> String {
+    let s = s.trim().trim_matches('"');
+    let low = s.to_ascii_lowercase();
+    let net = ["smb://", "file://", "//"].iter().find(|p| low.starts_with(**p) && !low.starts_with("file:///"));
+    let s = match net {
+        Some(p) => format!("{NETWORK}{}", s[p.len()..].replace('/', "\\")),
+        None => s.to_string(),
+    };
+    if unc(&s).is_some_and(|p| !p.is_empty()) { s.trim_end_matches('\\').into() } else { s }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -440,6 +496,22 @@ mod tests {
         let mut v = vec!["file10", "File2", "file1", "a", "file02"];
         v.sort_by(|a, b| natural(a, b));
         assert_eq!(v, ["a", "file1", "File2", "file02", "file10"]);
+    }
+
+    #[test]
+    fn network_addresses() {
+        assert_eq!(tidy_address(" smb://nas/Media/Films/ "), r"\\nas\Media\Films");
+        assert_eq!(tidy_address("//nas"), r"\\nas");
+        assert_eq!(tidy_address(r"C:\Files"), r"C:\Files");
+        assert!(unc(r"\\?\C:\x").is_none() && unc(r"C:\x").is_none());
+        let mut l = Loc { archive: None, path: r"\\nas\Media\Films".into() };
+        assert_eq!(l.crumbs().iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["Network", "nas", "Media", "Films"]);
+        let mut seen = vec![];
+        while let Some((up, name)) = l.up() {
+            seen.push(format!("{} {} {}", up.title(), name, up.folder().is_some()));
+            l = up;
+        }
+        assert_eq!(seen, ["Media Films true", "nas Media false", r"Network \\nas false", "This PC  false"]);
     }
 
     #[test]

@@ -8,6 +8,28 @@ public static class W {
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int a, out R r, int n);
   public struct R { public int L, T, Rt, B; }
+  [DllImport("user32.dll")] static extern void mouse_event(int f, int x, int y, int d, IntPtr e);
+  [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h, ref Point p);
+  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out R r);
+  [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr h, int id);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr h, IntPtr after, string c, string t);
+  public static Point At(IntPtr h, int x, int y) { var p = new Point(x, y); ClientToScreen(h, ref p); return p; }
+  // The middle of a row in the left (0) or right (1) list.
+  public static Point Row(IntPtr h, int half, int row) {
+    IntPtr l = GetDlgItem(h, half == 0 ? 1000 : 1003); R a, b;
+    GetWindowRect(l, out a); GetWindowRect(FindWindowEx(l, IntPtr.Zero, "SysHeader32", null), out b);
+    return new Point(a.L + 90, b.B + 28 * row + 14);
+  }
+  static void Go(Point a, Point b) {
+    for (int i = 1; i <= 15; i++) { SetCursorPos(a.X + (b.X - a.X) * i / 15, a.Y + (b.Y - a.Y) * i / 15); mouse_event(1, 0, 0, 0, IntPtr.Zero); System.Threading.Thread.Sleep(25); }
+  }
+  // Drags with the real mouse, resting a second at each stop.
+  public static void Drag(params Point[] p) {
+    SetCursorPos(p[0].X, p[0].Y); System.Threading.Thread.Sleep(300);
+    mouse_event(2, 0, 0, 0, IntPtr.Zero); System.Threading.Thread.Sleep(200);
+    for (int i = 1; i < p.Length; i++) { Go(p[i - 1], p[i]); System.Threading.Thread.Sleep(1100); }
+    mouse_event(4, 0, 0, 0, IntPtr.Zero);
+  }
 }
 // Pictures of a part of the screen, as fast as they come.
 public class Film {
@@ -89,8 +111,42 @@ foreach ($m in @(@(1, 'light'), @(2, 'dark'))) {
   $s.Save("$PWD\window-$($m[1]).png")
   "$($m[1]): $($s.Width) x $($s.Height), title: $($p.MainWindowTitle)"
   $seen = @{}
-  foreach ($x in 20..560) { $c = $s.GetPixel($x, 480); $seen["$c"] = 1 }
+  foreach ($x in 200..560) { $c = $s.GetPixel($x, 480); $seen["$c"] = 1 }
   $lines = $seen.Count -gt 1
   [void]$p.CloseMainWindow(); if (-not $p.WaitForExit(5000)) { throw "The window did not close" }
   if ($lines) { throw "There are lines in the empty part of the list" }
 }
+
+# Drags files with the mouse to a folder shared by this PC, in a split window
+# and from tab to tab.
+New-Item -ItemType Directory -Force C:\From, C:\To | Out-Null
+"Dear reader" | Set-Content C:\From\Letter.txt
+net share CreelTo=C:\To /GRANT:Everyone,FULL
+function Arrived($f) {
+  for ($n = 0; $n -lt 40 -and -not (Test-Path $f); $n++) { Start-Sleep -Milliseconds 250 }
+  if (-not (Test-Path $f)) { $p.Refresh(); throw "$f didn't arrive; there: $(Get-ChildItem C:\To -Recurse), title: $($p.MainWindowTitle)" }
+  "Dragged to $f"; Start-Sleep 1
+}
+function Open($what) {
+  $p = if ($what) { Start-Process C:\Creel\Creel.exe $what -PassThru } else { Start-Process C:\Creel\Creel.exe -PassThru }
+  Start-Sleep 4; $p.Refresh(); [void][W]::SetForegroundWindow($p.MainWindowHandle); $p
+}
+"[Creel]`r`ntheme=1`r`nx=8`r`ny=8`r`nw=1000`r`nh=690`r`npreview=0`r`nsplit=1`r`nfolder=C:\From`r`nfolder2=\\localhost\CreelTo`r`nfavorites=C:\Holiday|\\localhost\CreelTo" | Set-Content C:\Creel\Creel.ini
+$p = Open
+[W]::Drag([W]::Row($p.MainWindowHandle, 0, 0), [W]::Row($p.MainWindowHandle, 1, 8))
+Arrived C:\To\Letter.txt
+[void]$p.CloseMainWindow(); if (-not $p.WaitForExit(5000)) { throw "The window did not close" }
+$p = Open C:\Holiday.7z
+$h = $p.MainWindowHandle
+[W]::Drag([W]::Row($h, 0, 2), [W]::Row($h, 1, 8))
+Arrived "C:\To\Packing list.txt"
+$r = New-Object W+R
+[void][W]::DwmGetWindowAttribute($h, 9, [ref]$r, 16)
+$s = New-Object Drawing.Bitmap ($r.Rt - $r.L), ($r.B - $r.T)
+[Drawing.Graphics]::FromImage($s).CopyFromScreen($r.L, $r.T, 0, 0, $s.Size)
+$s.Save("$PWD\window-split.png")
+[Windows.Forms.SendKeys]::SendWait('{F9}'); Start-Sleep 2
+[W]::Drag([W]::Row($h, 0, 0), [W]::At($h, 338, 22), [W]::Row($h, 0, 8))
+Arrived C:\To\Maps\route.csv
+[void]$p.CloseMainWindow(); if (-not $p.WaitForExit(5000)) { throw "The window did not close" }
+net share CreelTo /delete /y

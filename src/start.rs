@@ -2,7 +2,7 @@
 
 use crate::settings::Settings;
 use crate::ui::actions::{self, Into};
-use crate::ui::{app, model::Loc, shell, update, win::*};
+use crate::ui::{app, model::Loc, net, shell, update, win::*};
 use creel_engine::create::{Format, Options};
 use creel_engine::extract::{Overwrite, free_name};
 use std::path::PathBuf;
@@ -54,9 +54,12 @@ pub fn main() {
     }
     app::register();
     let folder = settings.text("folder", "");
+    let second = settings.on("split", false).then(|| settings.text("folder2", ""));
+    // Another computer isn't asked before the window is there.
+    let there = |f: &str| !f.is_empty() && (net::remote(f) || PathBuf::from(f).is_dir());
     let a = app::create(settings, true);
     let start = match PathBuf::from(&folder) {
-        p if !folder.is_empty() && p.is_dir() => Loc::disk(&p),
+        p if there(&folder) => Loc::disk(&p),
         _ => shell::known_folder(&FOLDERID_Downloads).filter(|p| p.is_dir()).map_or(Loc::drives(), |p| Loc::disk(&p)),
     };
     let first = paths.first().cloned();
@@ -67,6 +70,9 @@ pub fn main() {
     };
     a.awaits_archive.set(first.as_ref().is_some_and(|p| !p.is_dir()));
     a.open_tab(start, true);
+    if let Some(f) = second {
+        a.set_split(true, Some(if there(&f) { Loc::disk(&PathBuf::from(f)) } else { Loc::drives() }));
+    }
     for (i, p) in paths.iter().enumerate() {
         if i > 0 || !p.is_dir() {
             a.visit(&p.to_string_lossy(), i > 0);
