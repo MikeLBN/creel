@@ -5,6 +5,7 @@ use super::draw::{self, *};
 use super::icons::{self, Icon};
 use super::model::{self, Col, Loc, Opened, Row, What};
 use super::preview::Preview;
+use super::thumbs::Thumbs;
 use super::win::*;
 use super::{actions, net, shell, theme};
 use crate::settings::Settings;
@@ -27,7 +28,15 @@ const ROW_H: f32 = 28.0;
 const SIDE_W: f32 = 184.0;
 /// The line over each half of a split window.
 const CAPTION_H: f32 = 28.0;
+/// One thumbnail with its name, and the picture in it.
+const CELL: (f32, f32) = (124.0, 146.0);
+const THUMB: f32 = 96.0;
 const TOP: f32 = TABS_H + NAV_H + CMD_H;
+
+/// Narrower windows leave the bar out.
+const SIDE_FROM: f32 = 640.0;
+/// The names of the settings for how each half shows its files.
+const VIEW: [&str; 2] = ["thumbs", "thumbs2"];
 
 const ID_LIST: i32 = 1000;
 const ID_LIST2: i32 = 1003;
@@ -73,6 +82,10 @@ enum Hit {
     Caption(usize),
     Star,
     Side(usize),
+    /// Shows or hides the bar on the left.
+    Panel,
+    /// Details, or thumbnails.
+    View(bool),
 }
 
 /// Where something dragged is over.
@@ -103,6 +116,10 @@ struct Pane {
     drop_row: Cell<i32>,
     /// Which columns the list has now.
     shape: Cell<u32>,
+    /// Shows thumbnails instead of lines.
+    thumbs: Cell<bool>,
+    /// An empty picture that gives the list the size of a thumbnail.
+    blank: Cell<HIMAGELIST>,
 }
 
 /// What is being dragged out of one of our own lists.
@@ -148,6 +165,7 @@ pub struct App {
     address: HWND,
     tip: HWND,
     pub preview: Preview,
+    pub thumbs: Thumbs,
     pub tabs: RefCell<Vec<Tab>>,
     pub settings: RefCell<Settings>,
     hot: Cell<Hit>,
@@ -312,7 +330,7 @@ pub fn create(settings: Settings, visible: bool) -> &'static App {
                 | WS_VISIBLE
                 | WS_TABSTOP
                 | WS_CLIPSIBLINGS
-                | WINDOW_STYLE(LVS_REPORT | LVS_OWNERDATA | LVS_OWNERDRAWFIXED | LVS_SHOWSELALWAYS | LVS_EDITLABELS | LVS_SHAREIMAGELISTS),
+                | WINDOW_STYLE(LVS_REPORT | LVS_OWNERDATA | LVS_OWNERDRAWFIXED | LVS_SHOWSELALWAYS | LVS_EDITLABELS | LVS_SHAREIMAGELISTS | LVS_AUTOARRANGE),
             0,
             0,
             10,
@@ -353,7 +371,7 @@ pub fn create(settings: Settings, visible: bool) -> &'static App {
         .unwrap_or_default();
         let a: &'static App = Box::leak(Box::new(App {
             h: hwnd,
-            panes: lists.map(|list| Pane { list, tab: Cell::new(0), hot_row: Cell::new(-1), drop_row: Cell::new(-1), shape: Cell::new(u32::MAX) }),
+            panes: lists.map(|list| Pane { list, tab: Cell::new(0), hot_row: Cell::new(-1), drop_row: Cell::new(-1), shape: Cell::new(u32::MAX), thumbs: Cell::new(false), blank: Cell::default() }),
             pane: Cell::new(0),
             split: Cell::new(false),
             away: Cell::new(false),
@@ -367,6 +385,7 @@ pub fn create(settings: Settings, visible: bool) -> &'static App {
             address,
             tip,
             preview: Preview::new(hwnd),
+            thumbs: Thumbs::default(),
             tabs: RefCell::new(vec![]),
             settings: RefCell::new(settings),
             hot: Cell::new(Hit::None),
@@ -387,6 +406,10 @@ pub fn create(settings: Settings, visible: bool) -> &'static App {
         }
         a.add_tip();
         a.apply_theme();
+        for (n, k) in VIEW.into_iter().enumerate() {
+            let on = a.settings.borrow().on(k, false);
+            a.on(n, || a.show_as(on));
+        }
         // Makes Windows ask again for the frame, now that we answer.
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         shell::accept_drops(hwnd, a);
@@ -540,8 +563,11 @@ impl App {
             let at = if n == 1 || second.is_some() { self.add_tab(second.unwrap_or_else(|| self.loc().outside()), cur + 1) } else { (cur + 1) % n };
             self.panes[1 - self.pane.get()].tab.set(at);
         } else if self.pane.get() == 1 {
+            let thumbs = self.p().thumbs.get();
             self.panes[0].tab.set(self.cur());
             self.pane.set(0);
+            self.show_as(thumbs);
+            self.settings.borrow_mut().set_on(VIEW[0], thumbs);
         }
         self.split.set(on);
         self.settings.borrow_mut().set_on("split", on);
@@ -622,7 +648,79 @@ impl App {
     }
 
     fn side_width(&self) -> f32 {
-        if area(self.h).w >= 840.0 && self.settings.borrow().on("sidebar", true) { SIDE_W } else { 0.0 }
+        if area(self.h).w >= SIDE_FROM && self.settings.borrow().on("sidebar", true) { SIDE_W } else { 0.0 }
+    }
+
+    pub fn toggle_side(&'static self) {
+        let on = self.settings.borrow().on("sidebar", true);
+        self.settings.borrow_mut().set_on("sidebar", !on);
+        self.layout();
+    }
+
+    /// Makes the list show thumbnails, or lines with details.
+    fn show_as(&self, thumbs: bool) {
+        let l = self.list();
+        let p = self.p();
+        if !thumbs {
+            if p.thumbs.replace(false) {
+                send(l, LVM_SETVIEW, LV_VIEW_DETAILS as usize, 0);
+                send(l, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_HIDELABELS as usize, 0);
+                self.fit_columns();
+            }
+            return;
+        }
+        if !p.thumbs.get() {
+            self.save_columns();
+        }
+        p.thumbs.set(true);
+        let s = scale(self.h);
+        let (w, h) = ((CELL.0 * s) as i32, (CELL.1 * s) as i32);
+        unsafe {
+            let blank = ImageList_Create(w, h, ILC_COLOR, 1, 0);
+            send(l, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, blank.0);
+            let old = p.blank.replace(blank);
+            if !old.is_invalid() {
+                let _ = ImageList_Destroy(Some(old));
+            }
+        }
+        send(l, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_HIDELABELS as usize, LVS_EX_HIDELABELS as isize);
+        send(l, LVM_SETVIEW, LV_VIEW_ICON as usize, 0);
+        let gap = (4.0 * s) as i32;
+        send(l, LVM_SETICONSPACING, 0, ((h + gap) << 16 | (w + gap)) as isize);
+        send(l, LVM_ARRANGE, LVA_DEFAULT as usize, 0);
+    }
+
+    /// Changes how the half in use shows its files.
+    fn set_view(&'static self, thumbs: bool) {
+        if thumbs == self.p().thumbs.get() {
+            return;
+        }
+        self.show_as(thumbs);
+        self.settings.borrow_mut().set_on(VIEW[self.pane.get()], thumbs);
+        let i = send(self.list(), LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize);
+        if i >= 0 {
+            send(self.list(), LVM_ENSUREVISIBLE, i as usize, 0);
+        }
+        self.redraw_lists();
+        redraw(self.h);
+        self.focus_list();
+    }
+
+    pub fn redraw_lists(&self) {
+        for p in self.shown() {
+            redraw(self.panes[p].list);
+        }
+    }
+
+    /// Where a thumbnail with its name is painted.
+    fn cell_rect(&self, i: usize) -> RECT {
+        let mut q = RECT { left: LVIR_ICON as i32, ..Default::default() };
+        send(self.list(), LVM_GETITEMRECT, i, &mut q as *mut _ as isize);
+        let s = scale(self.h);
+        q.left += (q.right - q.left - (CELL.0 * s) as i32) / 2;
+        q.right = q.left + (CELL.0 * s) as i32;
+        q.bottom = q.top + (CELL.1 * s) as i32;
+        q
     }
 
     fn scroll_side(&self, by: f32) {
@@ -1033,6 +1131,7 @@ impl App {
     }
 
     fn show_rows(&'static self) {
+        self.thumbs.reset();
         let shape = self.shape();
         let (n, want) = self.with(|t| (t.rows.len(), if t.loading { vec![] } else { std::mem::take(&mut t.select) }));
         self.filling.set(true);
@@ -1077,12 +1176,15 @@ impl App {
         }
         self.filling.set(false);
         self.selection_changed();
-        redraw(self.list());
+        self.redraw_lists();
         redraw(self.h);
     }
 
     /// The name column takes the room the others leave.
     fn fit_columns(&self) {
+        if self.p().thumbs.get() {
+            return;
+        }
         let n = self.columns().len();
         let s = scale(self.h);
         let bar = unsafe { GetSystemMetrics(SM_CXVSCROLL) };
@@ -1096,6 +1198,9 @@ impl App {
     /// Paints the room under the last row plain. Windows' own look for lists
     /// draws lines between the columns there.
     fn clear_rest(&self, dc: Option<HDC>) {
+        if self.p().thumbs.get() {
+            return;
+        }
         let mut q = client(self.list());
         let head = HWND(send(self.list(), LVM_GETHEADER, 0, 0) as _);
         q.top = client(head).bottom;
@@ -1120,6 +1225,9 @@ impl App {
     }
 
     fn save_columns(&self) {
+        if self.p().thumbs.get() {
+            return;
+        }
         let shape = self.p().shape.get();
         let s = scale(self.h);
         // The first one only takes what room there is.
@@ -1439,7 +1547,7 @@ impl App {
             return self.commands().iter().find(|c| c.0.has(x, y) && c.4).map_or(Hit::None, |c| Hit::Cmd(c.1));
         }
         if y >= a.h - STATUS_H {
-            return Hit::None;
+            return self.status_buttons().into_iter().find(|b| b.0.has(x, y)).map_or(Hit::None, |b| b.1);
         }
         let (l, p) = self.list_area();
         if p.w > 0.0 && x >= l.right() && x < p.x {
@@ -1474,6 +1582,10 @@ impl App {
             Hit::ClearSearch => "Clear the search".into(),
             Hit::Star if self.loc().pin().is_some_and(|p| self.is_favorite(&p)) => "Remove from favorites (Ctrl+D)".into(),
             Hit::Star => "Add to favorites (Ctrl+D)".into(),
+            Hit::Panel if self.side_width() > 0.0 => "Hide the navigation panel".into(),
+            Hit::Panel => "Show the navigation panel".into(),
+            Hit::View(false) => "Details (Ctrl+Shift+6)".into(),
+            Hit::View(true) => "Thumbnails (Ctrl+Shift+2)".into(),
             Hit::Side(i) => match self.side().into_iter().nth(i) {
                 Some((_, Side::Go { path, .. })) if path.len() > 2 => path,
                 _ => String::new(),
@@ -1713,9 +1825,14 @@ impl App {
             let q = r(0.0, a.h - STATUS_H, a.w, STATUS_H);
             p.fill(r(0.0, q.y, a.w, 1.0), t.line);
             let (left, right) = self.status();
-            let rw = draw::measure(&right, SMALL, 900.0).0 + 4.0;
-            p.text(&right, r(a.w - rw - 14.0, q.y, rw, q.h), SMALL.right(), t.dim);
-            p.text(&left, r(14.0, q.y, (a.w - rw - 40.0).max(0.0), q.h), SMALL, t.dim);
+            let say = if right.is_empty() { left } else { format!("{left}    {right}") };
+            p.text(&say, r(80.0, q.y + 1.0, (a.w - 160.0).max(0.0), q.h - 1.0), SMALL.center(), t.dim);
+            for (q, h, icon, on) in self.status_buttons() {
+                if h == hot {
+                    p.round(q, 4.0, if h == press { t.press } else { t.hover });
+                }
+                p.icon(icon, q.x + 7.0, q.y + 4.0, 20.0, if on { t.accent } else { t.dim });
+            }
         });
     }
 
@@ -1748,6 +1865,18 @@ impl App {
             let q = l[0].0;
             p.outline(r(q.x, q.y, q.w, l[end].0.y - q.y), 6.0, t.accent);
         }
+    }
+
+    /// The buttons at both ends of the status bar, and whether each is on.
+    fn status_buttons(&self) -> [(R, Hit, Icon, bool); 3] {
+        let a = area(self.h);
+        let thumbs = self.p().thumbs.get();
+        let at = |x: f32| r(x, a.h - STATUS_H + 2.0, 30.0, 24.0);
+        [
+            (at(6.0), Hit::Panel, icons::PANEL_16, self.side_width() > 0.0),
+            (at(a.w - 68.0), Hit::View(false), icons::DETAILS_16, !thumbs),
+            (at(a.w - 36.0), Hit::View(true), icons::THUMBS_16, thumbs),
+        ]
     }
 
     fn status(&self) -> (String, String) {
@@ -1853,6 +1982,63 @@ impl App {
                 let _ = ImageList_DrawEx(il, row.icon, d.hDC, x, y, 0, 0, COLORREF(CLR_NONE as u32), back.gdi(), style);
             }
         }
+    }
+
+    fn paint_cell(&self, dc: HDC, i: usize) {
+        let t = theme::get();
+        let s = scale(self.h);
+        let Some((loc, row)) = self.tabs.try_borrow().ok().and_then(|tabs| {
+            let t = tabs.get(self.cur())?;
+            Some((t.loc.clone(), t.rows.get(i)?.clone()))
+        }) else {
+            return;
+        };
+        let q = self.cell_rect(i);
+        let view = client(self.list());
+        if q.bottom <= 0 || q.top >= view.bottom {
+            return;
+        }
+        let state = send(self.list(), LVM_GETITEMSTATE, i, (LVIS_SELECTED.0 | LVIS_FOCUSED.0) as isize) as u32;
+        let selected = state & LVIS_SELECTED.0 != 0;
+        let focused = state & LVIS_FOCUSED.0 != 0;
+        let list_focus = unsafe { GetFocus() == self.list() };
+        let drop = self.p().drop_row.get() == i as i32;
+        let px = (THUMB * s) as u32;
+        let found = self.thumbs.get(&loc, &row, px);
+        let framed = found.is_some();
+        let pic = found.or_else(|| self.thumbs.icon(row.icon, px));
+        draw::into(dc, q, s, |p| {
+            let (w, h) = CELL;
+            p.fill(r(0.0, 0.0, w + 1.0, h + 1.0), t.list);
+            let bar = r(1.0, 1.0, w - 2.0, h - 2.0);
+            if selected {
+                p.round(bar, 4.0, if list_focus { t.select } else { t.select.mix(t.list, 0.45) });
+            } else if drop || self.p().hot_row.get() == i as i32 {
+                p.round(bar, 4.0, t.hover.mix(t.list, 0.35));
+            }
+            if drop || focused && list_focus && !selected {
+                p.outline(bar, 4.0, t.accent);
+            }
+            if let Some(pic) = &pic {
+                // Whole pixels, so that it stays sharp.
+                let k = (px as f32 / pic.w.max(pic.h) as f32).min(1.0);
+                let (pw, ph) = ((pic.w as f32 * k).round(), (pic.h as f32 * k).round());
+                let x = ((w * s - pw) / 2.0).round();
+                // Pictures stand in the middle, as icons do.
+                let y = (7.0 * s + (px as f32 - ph) / 2.0).round();
+                let a = r(x / s, y / s, pw / s, ph / s);
+                p.picture(pic, a);
+                if framed {
+                    p.outline(a, 0.0, t.line);
+                }
+            }
+            let mut name = r(6.0, 107.0, w - 12.0, 36.0);
+            if row.encrypted || row.link {
+                p.icon(if row.encrypted { icons::LOCK } else { icons::LINK }, 6.0, 109.0, 13.0, t.faint);
+                name = r(20.0, 107.0, w - 40.0, 36.0);
+            }
+            p.text(&cell(&row, Col::Name), name, SMALL.wrap().center(), if row.attrs & 2 != 0 { t.faint } else { t.text });
+        });
     }
 
     fn paint_header(&self, d: &NMCUSTOMDRAW) -> isize {
@@ -2039,7 +2225,9 @@ impl App {
                     let _ = SetFocus(Some(self.search));
                     send(self.search, EM_SETSEL, 0, -1);
                 },
-                (n @ b'1'..=b'9', true, _, _) => self.switch(if n == b'9' { self.tabs.borrow().len() - 1 } else { (n - b'1') as usize }),
+                (b'6', true, true, _) => self.set_view(false),
+                (b'2', true, true, _) => self.set_view(true),
+                (n @ b'1'..=b'9', true, false, _) => self.switch(if n == b'9' { self.tabs.borrow().len() - 1 } else { (n - b'1') as usize }),
                 _ => return false,
             },
         }
@@ -2161,6 +2349,8 @@ impl App {
                 self.focus_list();
             }
             Hit::Cmd(c) => self.command(c),
+            Hit::Panel => self.toggle_side(),
+            Hit::View(thumbs) => self.set_view(thumbs),
             Hit::Min => unsafe {
                 let _ = ShowWindow(self.h, SW_MINIMIZE);
             },
@@ -2297,7 +2487,8 @@ impl App {
 
     fn row_at(&self, p: POINT) -> i32 {
         let mut h = LVHITTESTINFO { pt: p, ..Default::default() };
-        send(self.list(), LVM_SUBITEMHITTEST, 0, &mut h as *mut _ as isize) as i32
+        let ask = if self.p().thumbs.get() { LVM_HITTEST } else { LVM_SUBITEMHITTEST };
+        send(self.list(), ask, 0, &mut h as *mut _ as isize) as i32
     }
 
     fn set_drop_row(&self, i: i32) {
@@ -2488,6 +2679,12 @@ unsafe extern "system" fn rename_proc(h: HWND, m: u32, a: WPARAM, b: LPARAM, _: 
         q.y = row.top + (row.bottom - row.top - height) / 2;
         q.cx = (send(app.list(), LVM_GETCOLUMNWIDTH, 0, 0) as i32 - (40.0 * s) as i32).max((80.0 * s) as i32);
         q.cy = height;
+        if app.p().thumbs.get() {
+            let c = app.cell_rect(i.max(0) as usize);
+            q.x = c.left + (3.0 * s) as i32;
+            q.y = c.top + (106.0 * s) as i32;
+            q.cx = c.right - c.left - (6.0 * s) as i32;
+        }
         q.flags &= !(SWP_NOMOVE | SWP_NOSIZE);
     }
     unsafe { DefSubclassProc(h, m, a, b) }
@@ -2703,6 +2900,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT
                 let _ = DeleteObject(app.font.replace(f).into());
                 let _ = SetWindowPos(h, None, q.left, q.top, q.right - q.left, q.bottom - q.top, SWP_NOZORDER | SWP_NOACTIVATE);
                 app.preview.rescale();
+                for n in 0..2 {
+                    app.on(n, || if app.p().thumbs.get() { app.show_as(true) });
+                }
                 app.layout();
                 LRESULT(0)
             }
@@ -2972,6 +3172,11 @@ unsafe fn notify(app: &'static App, b: LPARAM) -> LRESULT {
         NM_CUSTOMDRAW => {
             let d = unsafe { &*(b.0 as *const NMCUSTOMDRAW) };
             match d.dwDrawStage {
+                CDDS_PREPAINT if app.p().thumbs.get() => return LRESULT(CDRF_NOTIFYITEMDRAW as isize),
+                CDDS_ITEMPREPAINT if app.p().thumbs.get() => {
+                    app.paint_cell(d.hdc, d.dwItemSpec);
+                    return LRESULT(CDRF_SKIPDEFAULT as isize);
+                }
                 CDDS_PREPAINT => return LRESULT(CDRF_NOTIFYPOSTPAINT as isize),
                 CDDS_POSTPAINT => app.clear_rest(Some(d.hdc)),
                 _ => {}

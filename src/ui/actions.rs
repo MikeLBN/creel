@@ -137,6 +137,7 @@ pub fn open_nested(app: &'static App, a: &Rc<Opened>, row: &Row, new_tab: bool, 
 /// Works on a shared archive, asking for its password when needed.
 fn unlocked<T>(w: &Worker, a: &Shared, name: &str, mut f: impl FnMut(&mut MutexGuard<'_, Box<dyn Archive>>) -> Result<T>) -> Result<T> {
     w.with_password(name, |pw| {
+        let way = super::thumbs::make_way();
         let mut g = loop {
             w.ctx.check()?;
             match a.try_lock() {
@@ -145,6 +146,7 @@ fn unlocked<T>(w: &Worker, a: &Shared, name: &str, mut f: impl FnMut(&mut MutexG
                 Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
             }
         };
+        drop(way);
         if let Some(p) = pw {
             g.set_password(p);
         }
@@ -1154,7 +1156,7 @@ pub fn more_menu(app: &'static App, x: i32, y: i32) {
         .item(4, "Properties\tAlt+Enter", true)
         .line()
         .check(5, "Show hidden files", app.settings.borrow().on("hidden", false))
-        .check(9, "Favorites on the left", app.settings.borrow().on("sidebar", true))
+        .check(9, "Navigation panel", app.settings.borrow().on("sidebar", true))
         .line()
         .item(6, "Settings...", true)
         .item(7, "Check for updates...", true)
@@ -1174,9 +1176,7 @@ pub fn more_menu(app: &'static App, x: i32, y: i32) {
             app.refresh_shown();
         }
         9 => {
-            let on = app.settings.borrow().on("sidebar", true);
-            app.settings.borrow_mut().set_on("sidebar", !on);
-            app.layout();
+            app.toggle_side();
         }
         6 => dialogs::settings(app),
         7 => updates::check(app),

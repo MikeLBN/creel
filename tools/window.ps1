@@ -4,6 +4,7 @@ Add-Type @'
 using System; using System.Drawing; using System.Runtime.InteropServices;
 public static class W {
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out R r);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int a, out R r, int n);
@@ -22,6 +23,11 @@ public static class W {
   }
   static void Go(Point a, Point b) {
     for (int i = 1; i <= 15; i++) { SetCursorPos(a.X + (b.X - a.X) * i / 15, a.Y + (b.Y - a.Y) * i / 15); mouse_event(1, 0, 0, 0, IntPtr.Zero); System.Threading.Thread.Sleep(25); }
+  }
+  public static void Click(Point p, int times) {
+    SetCursorPos(p.X, p.Y); System.Threading.Thread.Sleep(300);
+    for (int i = 0; i < times; i++) { mouse_event(2, 0, 0, 0, IntPtr.Zero); mouse_event(4, 0, 0, 0, IntPtr.Zero); System.Threading.Thread.Sleep(60); }
+    System.Threading.Thread.Sleep(1200);
   }
   // Drags with the real mouse, resting a second at each stop.
   public static void Drag(params Point[] p) {
@@ -127,6 +133,19 @@ function Arrived($f) {
   if (-not (Test-Path $f)) { $p.Refresh(); throw "$f didn't arrive; there: $(Get-ChildItem C:\To -Recurse), title: $($p.MainWindowTitle)" }
   "Dragged to $f"; Start-Sleep 1
 }
+function Shoot($h, $name) {
+  $r = New-Object W+R
+  [void][W]::DwmGetWindowAttribute($h, 9, [ref]$r, 16)
+  $s = New-Object Drawing.Bitmap ($r.Rt - $r.L), ($r.B - $r.T)
+  [Drawing.Graphics]::FromImage($s).CopyFromScreen($r.L, $r.T, 0, 0, $s.Size)
+  $s.Save("$PWD\window-$name.png")
+}
+# The same picture as text, to be seen in the log.
+function Tell($name) {
+  $m = New-Object IO.MemoryStream
+  [Drawing.Image]::FromFile("$PWD\window-$name.png").Save($m, [Drawing.Imaging.ImageFormat]::Jpeg)
+  "PICTURE $name " + [Convert]::ToBase64String($m.ToArray())
+}
 function Open($what) {
   $p = if ($what) { Start-Process C:\Creel\Creel.exe $what -PassThru } else { Start-Process C:\Creel\Creel.exe -PassThru }
   Start-Sleep 4; $p.Refresh(); [void][W]::SetForegroundWindow($p.MainWindowHandle); $p
@@ -140,13 +159,36 @@ $p = Open C:\Holiday.7z
 $h = $p.MainWindowHandle
 [W]::Drag([W]::Row($h, 0, 2), [W]::Row($h, 1, 8))
 Arrived "C:\To\Packing list.txt"
-$r = New-Object W+R
-[void][W]::DwmGetWindowAttribute($h, 9, [ref]$r, 16)
-$s = New-Object Drawing.Bitmap ($r.Rt - $r.L), ($r.B - $r.T)
-[Drawing.Graphics]::FromImage($s).CopyFromScreen($r.L, $r.T, 0, 0, $s.Size)
-$s.Save("$PWD\window-split.png")
+Shoot $h split
 [Windows.Forms.SendKeys]::SendWait('{F9}'); Start-Sleep 2
 [W]::Drag([W]::Row($h, 0, 0), [W]::At($h, 338, 22), [W]::Row($h, 0, 8))
 Arrived C:\To\Maps\route.csv
 [void]$p.CloseMainWindow(); if (-not $p.WaitForExit(5000)) { throw "The window did not close" }
 net share CreelTo /delete /y
+
+# Thumbnails on disk and in an archive, and the buttons in the status bar.
+"[Creel]`r`ntheme=1`r`nx=8`r`ny=8`r`nw=1000`r`nh=690`r`nthumbs=1`r`nfolder=C:\Holiday\Photos" | Set-Content C:\Creel\Creel.ini
+$p = Open
+$h = $p.MainWindowHandle
+$a = [W]::At($h, 0, 0)
+function Spot($x, $y) { New-Object Drawing.Point ($a.X + $x), ($a.Y + $y) }
+[W]::Click((Spot 380 200), 1)
+Start-Sleep 2; Shoot $h thumbs; Tell thumbs
+[Windows.Forms.SendKeys]::SendWait('{F2}'); Start-Sleep 1; Shoot $h rename; Tell rename
+[Windows.Forms.SendKeys]::SendWait('Pond{ENTER}'); Start-Sleep 3
+if (-not (Test-Path C:\Holiday\Photos\Pond.jpg) -or (Test-Path C:\Holiday\Photos\Lake.jpg)) { throw "Not renamed: $(Get-ChildItem C:\Holiday\Photos)" }
+"Renamed a thumbnail"
+[void]$p.CloseMainWindow(); if (-not $p.WaitForExit(5000)) { throw "The window did not close" }
+"[Creel]`r`ntheme=2`r`nx=8`r`ny=8`r`nw=1000`r`nh=690`r`nthumbs=1" | Set-Content C:\Creel\Creel.ini
+$p = Open C:\Holiday.7z
+$h = $p.MainWindowHandle
+[W]::Click((Spot 380 200), 2)
+Start-Sleep 2; Shoot $h thumbs-archive; Tell thumbs-archive
+$c = New-Object W+R; [void][W]::GetClientRect($h, [ref]$c)
+[W]::Click((Spot 21 ($c.B - 14)), 1)
+[W]::Click((Spot ($c.Rt - 53) ($c.B - 14)), 1)
+Start-Sleep 1; Shoot $h buttons; Tell buttons
+[void]$p.CloseMainWindow(); if (-not $p.WaitForExit(5000)) { throw "The window did not close" }
+$ini = Get-Content C:\Creel\Creel.ini
+if ($ini -notcontains 'sidebar=0' -or $ini -contains 'thumbs=1') { throw "The buttons did nothing: $ini" }
+"The buttons in the status bar work"

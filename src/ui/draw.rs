@@ -117,10 +117,10 @@ impl Gfx {
             } else {
                 let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                 let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                let t = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() };
-                if let Ok(sign) = self.dw.CreateEllipsisTrimmingSign(&f) {
-                    let _ = f.SetTrimming(&t, &sign);
-                }
+            }
+            let t = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() };
+            if let Ok(sign) = self.dw.CreateEllipsisTrimmingSign(&f) {
+                let _ = f.SetTrimming(&t, &sign);
             }
             self.fonts.insert(key, f.clone());
             f

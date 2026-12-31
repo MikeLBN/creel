@@ -10,5 +10,6 @@ pub mod net;
 pub mod preview;
 pub mod shell;
 pub mod theme;
+pub mod thumbs;
 pub mod update;
 pub mod win;

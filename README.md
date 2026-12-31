@@ -11,6 +11,7 @@ Get `Creel.exe` from the [latest release](https://github.com/MikeLBN/creel/relea
 - Browses folders and archives in tabs, with search
 - Opens network shares: type `\\server` or `\\server\share`, or look under Network. A share that needs a password brings up Windows' own sign-in; Creel never sees the password
 - Split view with two folders side by side (F9). Extracting suggests the other side
+- Details or thumbnails, chosen at the right of the status bar for each side. Thumbnails work inside archives too
 - Drags files between tabs and sides: folder to folder copies (with Shift, moves), out of an archive extracts, into an archive adds. Hold them over a tab to bring it up
 - Favorites for folders, shares and archives, by the star, Ctrl+D or dragging them to the left
 - Previews text and pictures inside an archive without unpacking them to disk

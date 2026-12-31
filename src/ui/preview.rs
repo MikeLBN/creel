@@ -6,7 +6,7 @@ use super::controls::{Tone, field_color};
 use super::draw::{self, *};
 use super::model::{Row, What};
 use super::win::*;
-use super::{dialogs, icons, shell, theme};
+use super::{dialogs, icons, shell, theme, thumbs};
 use creel_engine::extract::size_text;
 use creel_engine::{Archive, Ctx, Error, extension, preview, source};
 use std::cell::{Cell, RefCell};
@@ -338,6 +338,7 @@ fn read(from: &From, max: usize, ctx: &Ctx) -> creel_engine::Result<(Vec<u8>, bo
         }
         From::Archive(a, i) => {
             // Taking turns with extraction and other previews.
+            let _way = thumbs::make_way();
             let mut g = loop {
                 ctx.check()?;
                 match a.try_lock() {
@@ -356,7 +357,7 @@ fn look(from: &From, name: &str, ctx: &Ctx) -> Found {
         Error::Cancelled => Found::Say(String::new()),
         e => Found::Say(e.to_string()),
     };
-    if PICTURES.contains(&extension(name).as_str()) {
+    if is_picture(name) {
         return match read(from, PICTURE_MAX, ctx) {
             Ok((_, false)) => Found::Say("This picture is too big to show here.".into()),
             Ok((d, _)) => picture(&d).unwrap_or_else(|| Found::Say("This picture can't be shown.".into())),
@@ -413,11 +414,20 @@ fn ansi(d: &[u8]) -> String {
     }
 }
 
+pub fn is_picture(name: &str) -> bool {
+    PICTURES.contains(&extension(name).as_str())
+}
+
 fn picture(d: &[u8]) -> Option<Found> {
+    decode(d, 1600, 700 << 20).map(|(p, w, h)| Found::Picture(p, w, h))
+}
+
+/// A picture made to fit `max` pixels each way, and how big it was.
+pub fn decode(d: &[u8], max: u32, memory: u64) -> Option<(Picture, u32, u32)> {
     use image::ImageDecoder;
     let mut rd = image::ImageReader::new(std::io::Cursor::new(d)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
-    limits.max_alloc = Some(700 << 20);
+    limits.max_alloc = Some(memory);
     rd.limits(limits);
     let mut dec = rd.into_decoder().ok()?;
     let turn = dec.orientation().ok();
@@ -426,9 +436,8 @@ fn picture(d: &[u8]) -> Option<Found> {
         img.apply_orientation(t);
     }
     let (w, h) = (img.width(), img.height());
-    const MAX: u32 = 1600;
-    if w > MAX || h > MAX {
-        img = img.thumbnail(MAX, MAX);
+    if w > max || h > max {
+        img = img.thumbnail(max, max);
     }
     let b = img.into_rgba8();
     let (pw, ph) = b.dimensions();
@@ -438,5 +447,5 @@ fn picture(d: &[u8]) -> Option<Found> {
         let m = |v: u8| ((v as u32 * a + 127) / 255) as u8;
         (c[0], c[1], c[2]) = (m(c[2]), m(c[1]), m(c[0]));
     }
-    Some(Found::Picture(Picture { w: pw, h: ph, px }, w, h))
+    Some((Picture { w: pw, h: ph, px }, w, h))
 }
