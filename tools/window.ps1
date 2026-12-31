@@ -147,6 +147,7 @@ function Tell($name) {
   "PICTURE $name " + [Convert]::ToBase64String($m.ToArray())
 }
 function Open($what) {
+  [void][W]::SetCursorPos(2, 740)
   $p = if ($what) { Start-Process C:\Creel\Creel.exe $what -PassThru } else { Start-Process C:\Creel\Creel.exe -PassThru }
   Start-Sleep 4; $p.Refresh(); [void][W]::SetForegroundWindow($p.MainWindowHandle); $p
 }

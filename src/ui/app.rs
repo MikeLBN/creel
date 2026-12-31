@@ -120,6 +120,8 @@ struct Pane {
     thumbs: Cell<bool>,
     /// An empty picture that gives the list the size of a thumbnail.
     blank: Cell<HIMAGELIST>,
+    /// The list's own tips, which would repeat every name under the mouse.
+    tips: Cell<isize>,
 }
 
 /// What is being dragged out of one of our own lists.
@@ -371,7 +373,7 @@ pub fn create(settings: Settings, visible: bool) -> &'static App {
         .unwrap_or_default();
         let a: &'static App = Box::leak(Box::new(App {
             h: hwnd,
-            panes: lists.map(|list| Pane { list, tab: Cell::new(0), hot_row: Cell::new(-1), drop_row: Cell::new(-1), shape: Cell::new(u32::MAX), thumbs: Cell::new(false), blank: Cell::default() }),
+            panes: lists.map(|list| Pane { list, tab: Cell::new(0), hot_row: Cell::new(-1), drop_row: Cell::new(-1), shape: Cell::new(u32::MAX), thumbs: Cell::new(false), blank: Cell::default(), tips: Cell::new(0) }),
             pane: Cell::new(0),
             split: Cell::new(false),
             away: Cell::new(false),
@@ -661,9 +663,19 @@ impl App {
     fn show_as(&self, thumbs: bool) {
         let l = self.list();
         let p = self.p();
+        // Thumbnails don't show up in a list that is meant to have its rows
+        // painted for it.
+        let own_rows = |on: bool| unsafe {
+            let s = GetWindowLongW(l, GWL_STYLE) as u32 & !LVS_OWNERDRAWFIXED;
+            SetWindowLongW(l, GWL_STYLE, (s | if on { LVS_OWNERDRAWFIXED } else { 0 }) as i32);
+        };
         if !thumbs {
             if p.thumbs.replace(false) {
+                send(l, LVM_SETTOOLTIPS, p.tips.get() as usize, 0);
+                own_rows(true);
                 send(l, LVM_SETVIEW, LV_VIEW_DETAILS as usize, 0);
+                // Asks again how high the rows are.
+                send(l, WM_SETFONT, self.font.get().0 as usize, 0);
                 send(l, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_HIDELABELS as usize, 0);
                 self.fit_columns();
             }
@@ -671,6 +683,7 @@ impl App {
         }
         if !p.thumbs.get() {
             self.save_columns();
+            p.tips.set(send(l, LVM_SETTOOLTIPS, 0, 0));
         }
         p.thumbs.set(true);
         let s = scale(self.h);
@@ -684,6 +697,7 @@ impl App {
             }
         }
         send(l, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_HIDELABELS as usize, LVS_EX_HIDELABELS as isize);
+        own_rows(false);
         send(l, LVM_SETVIEW, LV_VIEW_ICON as usize, 0);
         let gap = (4.0 * s) as i32;
         send(l, LVM_SETICONSPACING, 0, ((h + gap) << 16 | (w + gap)) as isize);
@@ -3172,6 +3186,8 @@ unsafe fn notify(app: &'static App, b: LPARAM) -> LRESULT {
         NM_CUSTOMDRAW => {
             let d = unsafe { &*(b.0 as *const NMCUSTOMDRAW) };
             match d.dwDrawStage {
+                // Asked without anything to paint while the list measures.
+                CDDS_PREPAINT if app.p().thumbs.get() && d.rc.right <= d.rc.left => {}
                 CDDS_PREPAINT if app.p().thumbs.get() => return LRESULT(CDRF_NOTIFYITEMDRAW as isize),
                 CDDS_ITEMPREPAINT if app.p().thumbs.get() => {
                     app.paint_cell(d.hdc, d.dwItemSpec);
