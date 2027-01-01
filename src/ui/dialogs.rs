@@ -1,9 +1,9 @@
 //! The questions the program asks.
 
-use super::app::App;
+use super::app::{App, Favorite};
 use super::controls::*;
 use super::draw::*;
-use super::icons;
+use super::icons::{self, Icon};
 use super::shell;
 use super::win::*;
 use creel_engine::create::{Format, Method};
@@ -75,6 +75,54 @@ pub fn line(owner: HWND, title: &str, text: &str, ok: &str) -> Option<String> {
     let r = d.run(e);
     let t = std::mem::take(&mut *TYPED.lock().unwrap());
     (r == IDOK.0).then_some(t)
+}
+
+/// Arrow keys move among the buttons from here to the next one marked.
+fn group(h: HWND) {
+    unsafe {
+        let s = GetWindowLongW(h, GWL_STYLE) as u32;
+        SetWindowLongW(h, GWL_STYLE, (s | WS_GROUP.0) as i32);
+    }
+}
+
+/// Lets a favorite have another name and icon. False if nothing changed.
+pub fn favorite(owner: HWND, f: &mut Favorite) -> bool {
+    const ACROSS: usize = 10;
+    let icons: Vec<(&str, Icon)> = std::iter::once(("", f.own_icon())).chain(icons::PICK.into_iter().filter(|i| i.1 != f.own_icon())).collect();
+    let (w, rows) = (420.0, icons.len().div_ceil(ACROSS) as f32);
+    let h = 152.0 + rows * 38.0;
+    let d = Dialog::new(owner, "Favorite", (w, h), false);
+    d.text("Name and icon", r(20.0, 16.0, w - 40.0, 22.0), STRONG, Tone::Normal);
+    let e = d.field(10, "", &f.shown_name(), false, r(20.0, 46.0, w - 40.0, 32.0), 0.0);
+    let all: Vec<HWND> = icons
+        .iter()
+        .enumerate()
+        .map(|(i, (name, icon))| {
+            let (x, y) = ((i % ACROSS) as f32 * 38.2, (i / ACROSS) as f32 * 38.0);
+            let name = if name.is_empty() { "default" } else { name };
+            let b = d.button(100 + i as i32, &name.replace('_', " "), Some(icon), Kind::Pick, r(20.0 + x, 90.0 + y, 36.0, 36.0));
+            send(b, BM_SETCHECK, usize::from(icons[i].0 == f.icon), 0);
+            b
+        })
+        .collect();
+    group(all[0]);
+    group(ok_cancel(&d, "Save", w, h));
+    let typed = Rc::new(RefCell::new((String::new(), 0)));
+    let out = typed.clone();
+    *d.on.borrow_mut() = Some(Box::new(move |d, id, code| {
+        if code == 0 && (id == IDOK.0 || id == IDCANCEL.0) {
+            let n = all.iter().position(|b| send(*b, BM_GETCHECK, 0, 0) != 0).unwrap_or(0);
+            *out.borrow_mut() = (text_of(e).trim().to_string(), n);
+            d.close(id);
+        }
+    }));
+    if d.run(e) != IDOK.0 {
+        return false;
+    }
+    let (name, n) = typed.take();
+    f.name = if name == f.own_name() { String::new() } else { name };
+    f.icon = icons[n].0.into();
+    true
 }
 
 pub fn conflict(owner: HWND, old: &Path, new: &Entry) -> Choice {

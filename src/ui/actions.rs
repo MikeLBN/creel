@@ -1026,7 +1026,7 @@ pub fn side_menu(app: &'static App, path: &str, favorite: Option<usize>, x: i32,
     m.item(1, "Open", true).default_item(1).item(2, "Open in a new tab", true);
     let mut l = app.favorites();
     if let Some(i) = favorite {
-        m.line().item(3, "Move up", i > 0).item(4, "Move down", i + 1 < l.len()).item(5, "Remove from favorites", true);
+        m.line().item(6, "Name and icon", true).item(3, "Move up", i > 0).item(4, "Move down", i + 1 < l.len()).item(5, "Remove from favorites", true);
     }
     match (m.show(app.h, x, y), favorite) {
         (1, _) => app.visit(path, false),
@@ -1040,6 +1040,13 @@ pub fn side_menu(app: &'static App, path: &str, favorite: Option<usize>, x: i32,
             app.set_favorites(&l);
         }
         (5, Some(_)) => app.toggle_favorite(path),
+        (6, Some(i)) => {
+            if let Some(f) = l.get_mut(i)
+                && dialogs::favorite(app.h, f)
+            {
+                app.set_favorites(&l);
+            }
+        }
         _ => {}
     }
 }

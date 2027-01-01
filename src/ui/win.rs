@@ -64,10 +64,37 @@ impl R {
     }
 }
 
+/// Moves a window. Where its corner changes, its old content isn't carried
+/// along, since that would show in the wrong place until it's painted again.
 pub fn place(h: HWND, a: R, s: f32) {
     let q = a.px(s);
     unsafe {
-        let _ = SetWindowPos(h, None, q.left, q.top, q.right - q.left, q.bottom - q.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        let mut old = RECT::default();
+        let _ = GetWindowRect(h, &mut old);
+        let mut at = [POINT { x: old.left, y: old.top }, POINT { x: old.right, y: old.bottom }];
+        MapWindowPoints(None, GetParent(h).ok(), &mut at);
+        let old = RECT { left: at[0].x, top: at[0].y, right: at[1].x, bottom: at[1].y };
+        if old == q {
+            return;
+        }
+        let moved = if (old.left, old.top) == (q.left, q.top) { SET_WINDOW_POS_FLAGS(0) } else { SWP_NOCOPYBITS };
+        let _ = SetWindowPos(h, None, q.left, q.top, q.right - q.left, q.bottom - q.top, SWP_NOZORDER | SWP_NOACTIVATE | moved);
+    }
+}
+
+/// Paints a window and all in it at once. Left to itself, Windows paints
+/// when there is no more input, and a moving mouse is input all the time.
+pub fn paint_now(h: HWND) {
+    unsafe {
+        let _ = RedrawWindow(Some(h), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    }
+}
+
+/// Waits until the screen has shown what is painted so far, which leaves a
+/// whole picture's time for the next step.
+pub fn next_frame() {
+    unsafe {
+        let _ = windows::Win32::Graphics::Dwm::DwmFlush();
     }
 }
 
@@ -151,9 +178,7 @@ pub fn veil(h: HWND, on: bool) {
 
 /// Paints everything in a veiled window, then lets it be seen.
 pub fn unveil(h: HWND) {
-    unsafe {
-        let _ = RedrawWindow(Some(h), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
-        let _ = windows::Win32::Graphics::Dwm::DwmFlush();
-    }
+    paint_now(h);
+    next_frame();
     veil(h, false);
 }

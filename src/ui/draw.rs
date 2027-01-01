@@ -49,6 +49,8 @@ struct Gfx {
     d2d: ID2D1Factory,
     dw: IDWriteFactory,
     rt: Option<ID2D1DCRenderTarget>,
+    /// The last large picture, as the graphics card has it.
+    picture: Option<(u32, ID2D1Bitmap)>,
     icons: HashMap<*const u8, ID2D1PathGeometry>,
     fonts: HashMap<(u32, bool, Align, bool, bool), IDWriteTextFormat>,
     family: HSTRING,
@@ -85,6 +87,7 @@ fn with<T>(f: impl FnOnce(&mut Gfx) -> T) -> T {
                 d2d: D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).expect("Direct2D"),
                 dw,
                 rt: None,
+                picture: None,
                 icons: HashMap::new(),
                 fonts: HashMap::new(),
                 family,
@@ -95,6 +98,11 @@ fn with<T>(f: impl FnOnce(&mut Gfx) -> T) -> T {
 }
 
 impl Gfx {
+    fn forget(&mut self) {
+        self.rt = None;
+        self.picture = None;
+    }
+
     fn font(&mut self, s: Style) -> IDWriteTextFormat {
         let key = ((s.size * 10.0) as u32, s.bold, s.align, s.wrap, s.mono);
         if let Some(f) = self.fonts.get(&key) {
@@ -174,6 +182,14 @@ pub struct Picture {
     pub h: u32,
     /// Premultiplied BGRA.
     pub px: Vec<u8>,
+    id: u32,
+}
+
+impl Picture {
+    pub fn new(w: u32, h: u32, px: Vec<u8>) -> Picture {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        Picture { w, h, px, id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
+    }
 }
 
 pub struct Paint {
@@ -208,7 +224,7 @@ pub fn into(dc: HDC, q: RECT, scale: f32, f: impl FnOnce(&Paint)) {
         let Some(rt) = rt else { return };
         unsafe {
             if rt.BindDC(dc, &q).is_err() {
-                with(|g| g.rt = None);
+                with(Gfx::forget);
                 continue;
             }
             rt.SetDpi(96.0 * scale, 96.0 * scale);
@@ -218,12 +234,47 @@ pub fn into(dc: HDC, q: RECT, scale: f32, f: impl FnOnce(&Paint)) {
             // The graphics driver may have been restarted; the next paint
             // starts over with a new target.
             if rt.EndDraw(None, None).is_err() {
-                with(|g| g.rt = None);
+                with(Gfx::forget);
                 redraw(WindowFromDC(dc));
             }
         }
         return;
     }
+}
+
+/// Where a window is painted before it shows. Kept for the next time.
+struct Buffer {
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    w: i32,
+    h: i32,
+}
+
+impl Buffer {
+    fn new(dc: HDC, w: i32, h: i32) -> Buffer {
+        // Some room to grow, so that not every step of resizing needs a new one.
+        let (w, h) = (w + 200, h + 200);
+        unsafe {
+            let mem = CreateCompatibleDC(Some(dc));
+            let bmp = CreateCompatibleBitmap(dc, w, h);
+            Buffer { dc: mem, bmp, old: SelectObject(mem, bmp.into()), w, h }
+        }
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(self.bmp.into());
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+thread_local! {
+    static BUFFER: std::cell::Cell<Option<Buffer>> = const { std::cell::Cell::new(None) };
 }
 
 /// Answers WM_PAINT without flicker.
@@ -233,14 +284,10 @@ pub fn window(h: HWND, f: impl FnOnce(&Paint, R)) {
         let dc = BeginPaint(h, &mut ps);
         let q = client(h);
         if q.right > 0 && q.bottom > 0 {
-            let mem = CreateCompatibleDC(Some(dc));
-            let bmp = CreateCompatibleBitmap(dc, q.right, q.bottom);
-            let old = SelectObject(mem, bmp.into());
-            into(mem, q, scale(h), |p| f(p, area(h)));
-            let _ = BitBlt(dc, 0, 0, q.right, q.bottom, Some(mem), 0, 0, SRCCOPY);
-            SelectObject(mem, old);
-            let _ = DeleteObject(bmp.into());
-            let _ = DeleteDC(mem);
+            let b = BUFFER.take().filter(|b| b.w >= q.right && b.h >= q.bottom).unwrap_or_else(|| Buffer::new(dc, q.right, q.bottom));
+            into(b.dc, q, scale(h), |p| f(p, area(h)));
+            let _ = BitBlt(dc, 0, 0, q.right, q.bottom, Some(b.dc), 0, 0, SRCCOPY);
+            BUFFER.set(Some(b));
         }
         let _ = EndPaint(h, &ps);
     }
@@ -342,8 +389,16 @@ impl Paint {
             dpiY: 96.0,
         };
         unsafe {
-            if let Ok(b) = self.rt.CreateBitmap(D2D_SIZE_U { width: p.w, height: p.h }, Some(p.px.as_ptr() as _), p.w * 4, &props) {
+            // Painting the same large picture over and over is what happens
+            // while a window is resized.
+            let kept = with(|g| g.picture.as_ref().filter(|k| k.0 == p.id).map(|k| k.1.clone()));
+            if let Some(b) = kept {
                 self.rt.DrawBitmap(&b, Some(&rf(a)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            } else if let Ok(b) = self.rt.CreateBitmap(D2D_SIZE_U { width: p.w, height: p.h }, Some(p.px.as_ptr() as _), p.w * 4, &props) {
+                self.rt.DrawBitmap(&b, Some(&rf(a)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                if p.w > 256 || p.h > 256 {
+                    with(|g| g.picture = Some((p.id, b)));
+                }
             }
         }
     }

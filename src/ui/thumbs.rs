@@ -314,7 +314,7 @@ fn pixels(b: HBITMAP) -> Option<Picture> {
             return None;
         }
         let px = solid(px);
-        px.iter().any(|b| *b != 0).then_some(Picture { w: w as u32, h: h as u32, px })
+        px.iter().any(|b| *b != 0).then_some(Picture::new(w as u32, h as u32, px))
     }
 }
 
@@ -339,7 +339,7 @@ fn big_icon(i: i32, size: u32) -> Option<Picture> {
     {
         let img = image::RgbaImage::from_raw(p.w, p.h, p.px)?;
         let img = image::imageops::thumbnail(&img, size, size);
-        return Some(Picture { w: size, h: size, px: img.into_raw() });
+        return Some(Picture::new(size, size, img.into_raw()));
     }
     [SHIL_EXTRALARGE, SHIL_LARGE, SHIL_SMALL].into_iter().filter_map(|l| icon_from(l as i32, i)).find(|p| p.px.iter().any(|b| *b != 0))
 }
@@ -371,7 +371,7 @@ pub fn painted(icon: HICON, w: i32, h: i32) -> Option<Picture> {
             let _ = DrawIconEx(dc, 0, 0, icon, w, h, 0, None, DI_NORMAL);
             let _ = GdiFlush();
             let px = std::slice::from_raw_parts(bits as *const u8, w as usize * h as usize * 4).to_vec();
-            p = Some(Picture { w: w as u32, h: h as u32, px: solid(px) });
+            p = Some(Picture::new(w as u32, h as u32, solid(px)));
             SelectObject(dc, old);
             let _ = DeleteObject(b.into());
         }

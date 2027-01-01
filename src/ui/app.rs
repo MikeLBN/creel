@@ -108,6 +108,53 @@ enum Side {
     Go { icon: Icon, name: String, path: String, favorite: Option<usize> },
 }
 
+/// A folder, share or archive at hand on the left.
+pub struct Favorite {
+    pub path: String,
+    /// One of `icons::PICK`, or empty for the usual one.
+    pub icon: String,
+    /// Empty for the name of the folder itself.
+    pub name: String,
+}
+
+impl Favorite {
+    /// `path>icon>name`, the last two only if they were chosen. Paths can't
+    /// have that sign in them either.
+    fn read(s: &str) -> Favorite {
+        let mut p = s.splitn(3, '>').map(String::from);
+        let mut next = || p.next().unwrap_or_default();
+        Favorite { path: next(), icon: next(), name: next() }
+    }
+
+    fn line(&self) -> String {
+        if self.icon.is_empty() && self.name.is_empty() {
+            return self.path.clone();
+        }
+        let name: String = self.name.chars().filter(|c| *c != '|' && !c.is_control()).collect();
+        format!("{}>{}>{}", self.path, self.icon, name.trim())
+    }
+
+    pub fn own_name(&self) -> String {
+        Loc { archive: None, path: self.path.clone() }.title()
+    }
+
+    pub fn own_icon(&self) -> Icon {
+        match model::unc(&self.path) {
+            _ if creel_engine::opens_as_archive(&self.path) => icons::ARCHIVE,
+            Some(p) if p.len() < 3 => icons::NETWORK,
+            _ => icons::FOLDER,
+        }
+    }
+
+    pub fn shown_name(&self) -> String {
+        if self.name.is_empty() { self.own_name() } else { self.name.clone() }
+    }
+
+    fn shown_icon(&self) -> Icon {
+        icons::PICK.iter().find(|i| i.0 == self.icon).map_or_else(|| self.own_icon(), |i| i.1)
+    }
+}
+
 /// A list and the tab it shows. The second one is only seen in a split window.
 struct Pane {
     list: HWND,
@@ -588,29 +635,29 @@ impl App {
 
     // Favorites.
 
-    pub fn favorites(&self) -> Vec<String> {
-        self.settings.borrow().text("favorites", "").split('|').filter(|s| !s.is_empty()).map(Into::into).collect()
+    pub fn favorites(&self) -> Vec<Favorite> {
+        self.settings.borrow().text("favorites", "").split('|').filter(|s| !s.is_empty()).map(Favorite::read).collect()
     }
 
-    pub fn set_favorites(&self, list: &[String]) {
+    pub fn set_favorites(&self, list: &[Favorite]) {
         let mut s = self.settings.borrow_mut();
         // No path can have this sign in it.
-        s.set("favorites", list.join("|"));
+        s.set("favorites", list.iter().map(Favorite::line).collect::<Vec<_>>().join("|"));
         s.save();
         drop(s);
         redraw(self.h);
     }
 
     pub fn is_favorite(&self, p: &str) -> bool {
-        self.favorites().iter().any(|f| f.eq_ignore_ascii_case(p))
+        self.favorites().iter().any(|f| f.path.eq_ignore_ascii_case(p))
     }
 
     pub fn toggle_favorite(&self, p: &str) {
         let mut l = self.favorites();
         let n = l.len();
-        l.retain(|f| !f.eq_ignore_ascii_case(p));
+        l.retain(|f| !f.path.eq_ignore_ascii_case(p));
         if l.len() == n {
-            l.push(p.into());
+            l.push(Favorite::read(p));
         }
         self.set_favorites(&l);
     }
@@ -623,13 +670,7 @@ impl App {
         }
         let mut v = vec![Side::Head("Favorites")];
         for (i, f) in self.favorites().into_iter().enumerate() {
-            let l = Loc { archive: None, path: f.clone() };
-            let icon = match model::unc(&f) {
-                _ if creel_engine::opens_as_archive(&f) => icons::ARCHIVE,
-                Some(p) if p.len() < 3 => icons::NETWORK,
-                _ => icons::FOLDER,
-            };
-            v.push(Side::Go { icon, name: l.title(), path: f, favorite: Some(i) });
+            v.push(Side::Go { icon: f.shown_icon(), name: f.shown_name(), path: f.path, favorite: Some(i) });
         }
         if v.len() == 1 {
             v.push(Side::Hint("Press the star or drag a folder here"));
@@ -677,7 +718,8 @@ impl App {
                 // Asks again how high the rows are.
                 send(l, WM_SETFONT, self.font.get().0 as usize, 0);
                 send(l, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_HIDELABELS as usize, 0);
-                self.fit_columns();
+                self.fit_columns(false);
+                self.fit_columns(true);
             }
             return;
         }
@@ -1168,7 +1210,8 @@ impl App {
                 };
                 send(self.list(), LVM_INSERTCOLUMNW, i, &c as *const _ as isize);
             }
-            self.fit_columns();
+            self.fit_columns(false);
+            self.fit_columns(true);
             send(self.list(), WM_SETREDRAW, 1, 0);
         }
         self.select_rows(&[]);
@@ -1195,7 +1238,9 @@ impl App {
     }
 
     /// The name column takes the room the others leave.
-    fn fit_columns(&self) {
+    /// Gives the first column what room there is in a list this wide, when
+    /// that makes it wider or narrower, as asked.
+    fn fit_columns(&self, wider: bool) {
         if self.p().thumbs.get() {
             return;
         }
@@ -1203,9 +1248,10 @@ impl App {
         let s = scale(self.h);
         let bar = unsafe { GetSystemMetrics(SM_CXVSCROLL) };
         let rest: i32 = (1..n).map(|i| send(self.list(), LVM_GETCOLUMNWIDTH, i, 0) as i32).sum();
-        let w = (self.pane_area(self.pane.get()).1.w * s) as i32 - bar - rest;
-        if n > 0 {
-            send(self.list(), LVM_SETCOLUMNWIDTH, 0, w.max((160.0 * s) as i32) as isize);
+        let w = ((self.pane_area(self.pane.get()).1.w * s) as i32 - bar - rest).max((160.0 * s) as i32);
+        let old = send(self.list(), LVM_GETCOLUMNWIDTH, 0, 0) as i32;
+        if n > 0 && w != old && (w > old) == wider {
+            send(self.list(), LVM_SETCOLUMNWIDTH, 0, w as isize);
         }
     }
 
@@ -1411,12 +1457,16 @@ impl App {
         let (_, p) = self.list_area();
         for n in self.shown() {
             self.on(n, || {
+                // Columns wider than the list, even for a moment, would bring
+                // up a scroll bar at its bottom.
+                self.fit_columns(false);
                 place(self.list(), self.pane_area(n).1, s);
                 if !self.tabs.borrow().is_empty() && self.p().shape.get() != self.shape() {
                     self.save_selection();
                     self.show_rows();
                 }
-                self.fit_columns();
+                self.fit_columns(false);
+                self.fit_columns(true);
             });
         }
         self.scroll_side(0.0);
@@ -1424,6 +1474,13 @@ impl App {
         place_edit(self.search, self.search_frame(), 34.0, 30.0, s);
         place_edit(self.address, self.address_frame(), 12.0, 12.0, s);
         redraw(self.h);
+    }
+
+    /// One step of dragging a divider.
+    fn drag_layout(&'static self) {
+        self.layout();
+        paint_now(self.h);
+        next_frame();
     }
 
     fn tab_rects(&self) -> Vec<R> {
@@ -2086,7 +2143,10 @@ impl App {
                 // Windows fills the room after the last column in its own color.
                 let mut q = client(d.hdr.hwndFrom);
                 let mut last = RECT::default();
-                send(d.hdr.hwndFrom, HDM_GETITEMRECT, self.columns().len() - 1, &mut last as *mut _ as isize);
+                // There are none yet when the window just opened.
+                if let Some(n) = self.columns().len().checked_sub(1) {
+                    send(d.hdr.hwndFrom, HDM_GETITEMRECT, n, &mut last as *mut _ as isize);
+                }
                 q.left = last.right;
                 if q.left < q.right {
                     draw::into(d.hdc, q, s, |p| {
@@ -2832,6 +2892,17 @@ unsafe extern "system" fn proc(h: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT
                 f(app);
                 LRESULT(0)
             }
+            WM_WINDOWPOSCHANGING => {
+                let r = DefWindowProcW(h, m, a, b);
+                let w = &mut *(b.0 as *mut WINDOWPOS);
+                let mut q = RECT::default();
+                let _ = GetWindowRect(h, &mut q);
+                // Pulled at its left or top: the old content would jump along.
+                if !w.flags.contains(SWP_NOSIZE) && !w.flags.contains(SWP_NOMOVE) && (w.x, w.y) != (q.left, q.top) && (w.cx, w.cy) != (q.right - q.left, q.bottom - q.top) {
+                    w.flags |= SWP_NOCOPYBITS;
+                }
+                r
+            }
             WM_NCCALCSIZE if a.0 != 0 => {
                 let q = &mut (*(b.0 as *mut NCCALCSIZE_PARAMS)).rgrc[0];
                 let n = overhang(h);
@@ -2911,6 +2982,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT
             WM_ERASEBKGND => LRESULT(1),
             WM_SIZE => {
                 app.layout();
+                if a.0 as u32 != SIZE_MINIMIZED && IsWindowVisible(h).as_bool() {
+                    paint_now(h);
+                }
                 LRESULT(0)
             }
             WM_GETMINMAXINFO => {
@@ -2981,13 +3055,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT
                 if app.press.get() == Hit::Splitter {
                     let w = (area(h).w - x).round().clamp(180.0, 900.0);
                     app.settings.borrow_mut().set("preview.w", w);
-                    app.layout();
+                    app.drag_layout();
                     return LRESULT(0);
                 }
                 if app.press.get() == Hit::Middle {
                     let (b, _) = app.list_area();
                     app.settings.borrow_mut().set("split.at", ((x - b.x) / b.w * 1000.0).round().clamp(200.0, 800.0));
-                    app.layout();
+                    app.drag_layout();
                     return LRESULT(0);
                 }
                 let hit = app.hit(x, y);

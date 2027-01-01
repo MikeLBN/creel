@@ -17,6 +17,8 @@ pub enum Kind {
     Check,
     /// Shows a value and opens a menu.
     Drop,
+    /// An icon out of several, of which one is chosen.
+    Pick,
 }
 
 struct Button {
@@ -44,18 +46,18 @@ unsafe extern "system" fn button_proc(h: HWND, m: u32, a: WPARAM, b: LPARAM, _: 
             d.hot.set(false);
             redraw(h);
         }
-        WM_SETTEXT | WM_ENABLE | BM_SETSTATE | WM_SETFOCUS | WM_KILLFOCUS | WM_UPDATEUISTATE => {
+        BM_SETCHECK if d.kind == Kind::Check => {
+            d.checked.set(a.0 != 0);
+            redraw(h);
+            return LRESULT(0);
+        }
+        WM_SETTEXT | WM_ENABLE | BM_SETSTATE | WM_SETFOCUS | WM_KILLFOCUS | WM_UPDATEUISTATE | BM_SETCHECK => {
             // Windows paints directly on some of these; ours goes on top.
             let r = unsafe { DefSubclassProc(h, m, a, b) };
             redraw(h);
             return r;
         }
         BM_GETCHECK if d.kind == Kind::Check => return LRESULT(d.checked.get() as isize),
-        BM_SETCHECK if d.kind == Kind::Check => {
-            d.checked.set(a.0 != 0);
-            redraw(h);
-            return LRESULT(0);
-        }
         WM_NCDESTROY => unsafe {
             let _ = RemoveWindowSubclass(h, Some(button_proc), 1);
             drop(Box::from_raw(data as *mut Button));
@@ -98,6 +100,15 @@ fn paint_button(h: HWND, d: &Button) {
                 let c = if pushed { t.accent.mix(t.surface, 0.25) } else if hot { t.accent.mix(t.surface, 0.12) } else { t.accent };
                 p.round(a, 4.0, c);
             }
+            Kind::Pick => {
+                let on = send(h, BM_GETCHECK, 0, 0) != 0;
+                if on || pushed || hot {
+                    p.round(a, 4.0, if pushed || on { t.press } else { t.hover });
+                }
+                if on {
+                    p.outline(a, 4.0, t.accent);
+                }
+            }
             Kind::Flat => {
                 if pushed || hot {
                     p.round(a, 4.0, if pushed { t.press } else { t.hover });
@@ -131,7 +142,11 @@ fn paint_button(h: HWND, d: &Button) {
 }
 
 pub fn button(parent: HWND, id: i32, text: &str, icon: Option<Icon>, kind: Kind) -> HWND {
-    let style = if kind == Kind::Check { BS_CHECKBOX } else { BS_PUSHBUTTON };
+    let style = match kind {
+        Kind::Check => BS_CHECKBOX,
+        Kind::Pick => BS_AUTORADIOBUTTON | BS_PUSHLIKE,
+        _ => BS_PUSHBUTTON,
+    };
     unsafe {
         let h = CreateWindowExW(
             WINDOW_EX_STYLE(0),

@@ -9,3 +9,13 @@ for n,c in names.items():
     assert d and 'transform' not in s and '<circle' not in s,n
     out.append(f'pub const {c}: Icon = "{d}";')
 open('./src/ui/icons.rs','w').write('\n'.join(out)+'\n')
+# The ones to choose from for a favorite, with the name that is kept for each.
+pick='folder archive hard_drive server cloud globe desktop laptop phone usb_stick arrow_download home briefcase building people person document book code database image camera video_clip music_note_2 headphones games paint_brush text_font wrench toolbox shield key money cart receipt calendar mail star heart flag bookmark tag pin lightbulb flash rocket airplane vehicle_car sport food'.split()
+with open('./src/ui/icons.rs','a') as f:
+    f.write(f'\npub const PICK: [(&str, Icon); {len(pick)}] = [\n')
+    for n in pick:
+        s=open(D+n+'_20_regular.svg').read()
+        d=' '.join(re.findall(r'<path[^>]* d="([^"]+)"',s))
+        assert d and 'transform' not in s and '<circle' not in s and '<rect' not in s,n
+        f.write(f'    ("{n}", "{d}"),\n')
+    f.write('];\n')

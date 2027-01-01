@@ -447,5 +447,5 @@ pub fn decode(d: &[u8], max: u32, memory: u64) -> Option<(Picture, u32, u32)> {
         let m = |v: u8| ((v as u32 * a + 127) / 255) as u8;
         (c[0], c[1], c[2]) = (m(c[2]), m(c[1]), m(c[0]));
     }
-    Some((Picture { w: pw, h: ph, px }, w, h))
+    Some((Picture::new(pw, ph, px), w, h))
 }
