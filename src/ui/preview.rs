@@ -61,9 +61,10 @@ pub fn register() {
 unsafe extern "system" fn proc(h: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT {
     unsafe {
         match m {
-            WM_PAINT => {
+            WM_PAINT | WM_PRINTCLIENT => {
                 let p = GetWindowLongPtrW(GetParent(h).unwrap_or_default(), GWLP_USERDATA) as *const App;
                 match p.as_ref() {
+                    Some(app) if m == WM_PRINTCLIENT => draw::elsewhere(HDC(a.0 as _), || app.preview.paint()),
                     Some(app) => app.preview.paint(),
                     None => return DefWindowProcW(h, m, a, b),
                 }
@@ -122,6 +123,11 @@ impl Preview {
             place(self.text, self.stage(), s);
             redraw(self.h);
         }
+    }
+
+    /// Its window, when it shows.
+    pub fn shown(&self) -> Option<HWND> {
+        unsafe { IsWindowVisible(self.h).as_bool().then_some(self.h) }
     }
 
     pub fn rescale(&self) {

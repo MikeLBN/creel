@@ -90,8 +90,7 @@ pub fn paint_now(h: HWND) {
     }
 }
 
-/// Waits until the screen has shown what is painted so far, which leaves a
-/// whole picture's time for the next step.
+/// Waits until the screen has shown what is painted so far.
 pub fn next_frame() {
     unsafe {
         let _ = windows::Win32::Graphics::Dwm::DwmFlush();

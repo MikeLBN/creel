@@ -1186,34 +1186,43 @@ impl App {
         self.with(|t| shape_of(t, w))
     }
 
+    /// Gives the list the columns that fit its width and what it shows. The
+    /// first one stays: without any, the list would scroll to its top.
+    fn set_columns(&self) {
+        let shape = self.shape();
+        if shape == self.p().shape.get() {
+            return;
+        }
+        self.save_columns();
+        self.p().shape.set(shape);
+        send(self.list(), WM_SETREDRAW, 0, 0);
+        while send(self.list(), LVM_DELETECOLUMN, 1, 0) != 0 {}
+        let head = HWND(send(self.list(), LVM_GETHEADER, 0, 0) as _);
+        let first = usize::from(send(head, HDM_GETITEMCOUNT, 0, 0) > 0);
+        let s = scale(self.h);
+        let name = SHAPES[shape as usize & 7].0;
+        for (i, (k, (c, label, w, _))) in columns_of(shape).into_iter().enumerate().skip(first) {
+            let w = self.settings.borrow().num(&format!("col.{name}.{k}"), w as i64).clamp(30, 2000) as f32;
+            let mut l: Vec<u16> = label.encode_utf16().chain([0]).collect();
+            let c = LVCOLUMNW {
+                mask: LVCF_TEXT | LVCF_WIDTH | LVCF_FMT,
+                fmt: if right_side(c) { LVCFMT_RIGHT } else { LVCFMT_LEFT },
+                cx: (w * s) as i32,
+                pszText: PWSTR(l.as_mut_ptr()),
+                ..Default::default()
+            };
+            send(self.list(), LVM_INSERTCOLUMNW, i, &c as *const _ as isize);
+        }
+        self.fit_columns(false);
+        self.fit_columns(true);
+        send(self.list(), WM_SETREDRAW, 1, 0);
+    }
+
     fn show_rows(&'static self) {
         self.thumbs.reset();
-        let shape = self.shape();
         let (n, want) = self.with(|t| (t.rows.len(), if t.loading { vec![] } else { std::mem::take(&mut t.select) }));
         self.filling.set(true);
-        if shape != self.p().shape.get() {
-            self.save_columns();
-            self.p().shape.set(shape);
-            send(self.list(), WM_SETREDRAW, 0, 0);
-            while send(self.list(), LVM_DELETECOLUMN, 0, 0) != 0 {}
-            let s = scale(self.h);
-            let name = SHAPES[shape as usize & 7].0;
-            for (i, (k, (c, label, w, _))) in columns_of(shape).into_iter().enumerate() {
-                let w = self.settings.borrow().num(&format!("col.{name}.{k}"), w as i64).clamp(30, 2000) as f32;
-                let mut l: Vec<u16> = label.encode_utf16().chain([0]).collect();
-                let c = LVCOLUMNW {
-                    mask: LVCF_TEXT | LVCF_WIDTH | LVCF_FMT,
-                    fmt: if right_side(c) { LVCFMT_RIGHT } else { LVCFMT_LEFT },
-                    cx: (w * s) as i32,
-                    pszText: PWSTR(l.as_mut_ptr()),
-                    ..Default::default()
-                };
-                send(self.list(), LVM_INSERTCOLUMNW, i, &c as *const _ as isize);
-            }
-            self.fit_columns(false);
-            self.fit_columns(true);
-            send(self.list(), WM_SETREDRAW, 1, 0);
-        }
+        self.set_columns();
         self.select_rows(&[]);
         send(self.list(), LVM_SETITEMCOUNT, n, 0);
         let hits: Vec<usize> = self.with(|t| {
@@ -1237,7 +1246,6 @@ impl App {
         redraw(self.h);
     }
 
-    /// The name column takes the room the others leave.
     /// Gives the first column what room there is in a list this wide, when
     /// that makes it wider or narrower, as asked.
     fn fit_columns(&self, wider: bool) {
@@ -1461,9 +1469,8 @@ impl App {
                 // up a scroll bar at its bottom.
                 self.fit_columns(false);
                 place(self.list(), self.pane_area(n).1, s);
-                if !self.tabs.borrow().is_empty() && self.p().shape.get() != self.shape() {
-                    self.save_selection();
-                    self.show_rows();
+                if !self.tabs.borrow().is_empty() {
+                    self.set_columns();
                 }
                 self.fit_columns(false);
                 self.fit_columns(true);
@@ -1478,9 +1485,15 @@ impl App {
 
     /// One step of dragging a divider.
     fn drag_layout(&'static self) {
-        self.layout();
-        paint_now(self.h);
-        next_frame();
+        let s = scale(self.h);
+        let b = self.list_area().0;
+        let part = r(b.x, b.y, area(self.h).w - b.x, b.h).px(s);
+        let change = || {
+            self.layout();
+            let lists = self.shown().into_iter().map(|n| self.on(n, || self.list()));
+            lists.chain(self.preview.shown()).collect()
+        };
+        at_once(self.h, part, change, || self.paint());
     }
 
     fn tab_rects(&self) -> Vec<R> {
@@ -2785,7 +2798,7 @@ unsafe extern "system" fn list_proc(h: HWND, m: u32, a: WPARAM, b: LPARAM, _: us
     if m == WM_SETFOCUS || m == WM_MBUTTONUP {
         app.activate(pane);
     }
-    if m == WM_NOTIFY || m == WM_MOUSEMOVE || m == WM_MOUSELEAVE || m == WM_PAINT {
+    if m == WM_NOTIFY || m == WM_MOUSEMOVE || m == WM_MOUSELEAVE || m == WM_PAINT || m == WM_PRINTCLIENT {
         return app.on(pane, || list_message(app, h, m, a, b));
     }
     list_message(app, h, m, a, b)
@@ -2829,9 +2842,10 @@ fn list_message(app: &'static App, h: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRE
         WM_XBUTTONUP | WM_APPCOMMAND => return unsafe { SendMessageW(app.h, m, Some(a), Some(b)) },
         WM_SETFOCUS | WM_KILLFOCUS => redraw(h),
         WM_CTLCOLOREDIT => return field_color(HDC(a.0 as _), theme::get().field),
-        WM_PAINT => {
+        WM_PAINT | WM_PRINTCLIENT => {
             let res = unsafe { DefSubclassProc(h, m, a, b) };
-            app.clear_rest(None);
+            let given = (m == WM_PRINTCLIENT).then_some(HDC(a.0 as _));
+            app.clear_rest(given);
             let text = app.tabs.try_borrow().ok().and_then(|t| {
                 let t = t.get(app.cur())?;
                 if !t.rows.is_empty() || t.loading {
@@ -2847,7 +2861,7 @@ fn list_message(app: &'static App, h: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRE
             });
             if let Some(s) = text {
                 unsafe {
-                    let dc = GetDC(Some(h));
+                    let dc = given.unwrap_or_else(|| GetDC(Some(h)));
                     let k = scale(h);
                     let mut q = client(h);
                     q.top = (70.0 * k) as i32;
@@ -2857,7 +2871,9 @@ fn list_message(app: &'static App, h: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRE
                         p.fill(a, theme::get().list);
                         p.text(&s, a.inset(20.0, 0.0), BODY.center(), theme::get().dim);
                     });
-                    ReleaseDC(Some(h), dc);
+                    if given.is_none() {
+                        ReleaseDC(Some(h), dc);
+                    }
                 }
             }
             return res;
@@ -3105,6 +3121,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT
                 let p = app.press.replace(Hit::None);
                 let _ = ReleaseCapture();
                 redraw(h);
+                if matches!(p, Hit::Splitter | Hit::Middle) {
+                    paint_now(h);
+                }
                 let s = scale(h);
                 if p != Hit::None && p == app.hit(lo(b.0) as f32 / s, hi(b.0) as f32 / s) {
                     app.click(p);

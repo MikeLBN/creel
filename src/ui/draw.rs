@@ -275,16 +275,70 @@ impl Drop for Buffer {
 
 thread_local! {
     static BUFFER: std::cell::Cell<Option<Buffer>> = const { std::cell::Cell::new(None) };
+    static PART: std::cell::Cell<Option<Buffer>> = const { std::cell::Cell::new(None) };
+    /// Where `window` paints instead of on the screen.
+    static ELSEWHERE: std::cell::Cell<Option<HDC>> = const { std::cell::Cell::new(None) };
+}
+
+impl Buffer {
+    fn take(from: &'static std::thread::LocalKey<std::cell::Cell<Option<Buffer>>>, dc: HDC, q: RECT) -> Buffer {
+        from.take().filter(|b| b.w >= q.right && b.h >= q.bottom).unwrap_or_else(|| Buffer::new(dc, q.right, q.bottom))
+    }
+}
+
+/// What a window paints with `f` lands in `dc`, for WM_PRINTCLIENT.
+pub fn elsewhere(dc: HDC, f: impl FnOnce()) {
+    let old = ELSEWHERE.replace(Some(dc));
+    f();
+    ELSEWHERE.set(old);
+}
+
+/// Changes windows inside a window, and shows a part of it in one go.
+/// Painted one by one, the screen would catch some of them at their new place
+/// and others still at the old one. `change` answers which ones to show, and
+/// `f` paints the window itself.
+pub fn at_once(h: HWND, part: RECT, change: impl FnOnce() -> Vec<HWND>, f: impl FnOnce()) {
+    unsafe {
+        // Lists and scroll bars paint some of it as soon as they change.
+        let _ = LockWindowUpdate(Some(h));
+        let children = change();
+        let dc = GetDCEx(Some(h), None, DCX_CACHE | DCX_LOCKWINDOWUPDATE);
+        let all = Buffer::take(&BUFFER, dc, client(h));
+        elsewhere(all.dc, f);
+        for c in children {
+            let mut q = RECT::default();
+            let _ = GetWindowRect(c, &mut q);
+            let mut at = [POINT { x: q.left, y: q.top }];
+            MapWindowPoints(None, Some(h), &mut at);
+            let size = RECT { left: 0, top: 0, right: q.right - q.left, bottom: q.bottom - q.top };
+            if size.right <= 0 || size.bottom <= 0 {
+                continue;
+            }
+            let b = Buffer::take(&PART, dc, size);
+            send(c, WM_PRINT, b.dc.0 as usize, (PRF_CLIENT | PRF_NONCLIENT | PRF_CHILDREN | PRF_ERASEBKGND) as isize);
+            let _ = BitBlt(all.dc, at[0].x, at[0].y, size.right, size.bottom, Some(b.dc), 0, 0, SRCCOPY);
+            PART.set(Some(b));
+        }
+        let _ = GdiFlush();
+        let _ = BitBlt(dc, part.left, part.top, part.right - part.left, part.bottom - part.top, Some(all.dc), part.left, part.top, SRCCOPY);
+        BUFFER.set(Some(all));
+        ReleaseDC(Some(h), dc);
+        let _ = LockWindowUpdate(None);
+        let _ = RedrawWindow(Some(h), None, None, RDW_VALIDATE | RDW_NOINTERNALPAINT | RDW_NOFRAME | RDW_ALLCHILDREN);
+    }
 }
 
 /// Answers WM_PAINT without flicker.
 pub fn window(h: HWND, f: impl FnOnce(&Paint, R)) {
+    if let Some(dc) = ELSEWHERE.take() {
+        return into(dc, client(h), scale(h), |p| f(p, area(h)));
+    }
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let dc = BeginPaint(h, &mut ps);
         let q = client(h);
         if q.right > 0 && q.bottom > 0 {
-            let b = BUFFER.take().filter(|b| b.w >= q.right && b.h >= q.bottom).unwrap_or_else(|| Buffer::new(dc, q.right, q.bottom));
+            let b = Buffer::take(&BUFFER, dc, q);
             into(b.dc, q, scale(h), |p| f(p, area(h)));
             let _ = BitBlt(dc, 0, 0, q.right, q.bottom, Some(b.dc), 0, 0, SRCCOPY);
             BUFFER.set(Some(b));
