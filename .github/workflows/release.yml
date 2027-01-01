@@ -3,7 +3,7 @@ name: Release
 on:
   push:
     branches: [main]
-    paths-ignore: ['**.md', 'docs/**', '.github/workflows/static.yml']
+    paths-ignore: ['**.md', 'docs/**', '.github/workflows/**', 'tools/wiki.sh']
   workflow_dispatch:
 
 permissions:

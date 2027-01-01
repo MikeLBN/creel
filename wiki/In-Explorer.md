@@ -1,7 +1,7 @@
 **Settings > Creel in Explorer's right-click and right-drag menus** adds two menus:
 
 - **Right-click** files, folders or archives: open, extract, compress.
-- **Drag with the right button** and let go over a folder: *Extract files...*, *Extract here*, *Extract to "name\"*, *Add to archive...*, *Add to "name.7z"* and *Add to "name.zip"*. Everything ends up in the folder you dropped on, network shares included.
+- **Drag with the right button** and let go over a folder: *Extract files...*, *Extract here*, *Extract to "name\\"*, *Add to archive...*, *Add to "name.7z"* and *Add to "name.zip"*. Everything ends up in the folder you dropped on, network shares included.
 
 ![Explorer's menu after dragging with the right button](https://raw.githubusercontent.com/MikeLBN/creel/main/docs/drag-menu.png)
 
