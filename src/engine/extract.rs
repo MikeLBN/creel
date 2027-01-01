@@ -89,51 +89,6 @@ pub fn safe_path(path: &str) -> Option<PathBuf> {
     (fine && !out.as_os_str().is_empty()).then_some(out)
 }
 
-pub fn safe_name(part: &str) -> String {
-    let mut s: String = part
-        .chars()
-        .map(|c| match c {
-            // A colon would write into a hidden stream of another file.
-            '<' | '>' | ':' | '"' | '|' | '?' | '*' | '/' | '\\' => '_',
-            c if (c as u32) < 32 => '_',
-            // Characters that turn text around are used to fake extensions.
-            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => '_',
-            c => c,
-        })
-        .collect();
-    // Windows drops these silently, which would make two names one.
-    if s.ends_with(['.', ' ']) {
-        s.pop();
-        s.push('_');
-    }
-    let stem = s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
-    let numbered = |p: &str| {
-        stem.strip_prefix(p).is_some_and(|r| {
-            r.chars().count() == 1 && r.chars().all(|c| c.is_ascii_digit() && c != '0' || "¹²³".contains(c))
-        })
-    };
-    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$")
-        || numbered("COM")
-        || numbered("LPT")
-    {
-        s.insert(0, '_');
-    }
-    s
-}
-
-/// `name (2).ext`, with the first number that is free.
-pub fn free_name(p: &Path) -> PathBuf {
-    if fs::symlink_metadata(p).is_err() {
-        return p.to_path_buf();
-    }
-    let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() && !p.is_dir() => (s.to_string(), format!(".{e}")),
-        _ => (name, String::new()),
-    };
-    (2..).map(|n| p.with_file_name(format!("{stem} ({n}){ext}"))).find(|p| fs::symlink_metadata(p).is_err()).unwrap()
-}
-
 type Ask<'a> = dyn FnMut(&Conflict) -> Choice + 'a;
 
 struct Writer<'a> {
@@ -519,28 +474,6 @@ impl Sink for Writer<'_> {
             }
         }
     }
-}
-
-/// The name of the folder an archive is unpacked into.
-pub fn folder_name(p: &Path) -> String {
-    let n = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let mut s = n.as_str();
-    s = s.strip_suffix(".001").unwrap_or(s);
-    let low = s.to_lowercase();
-    if let Some(i) = low.rfind(".part")
-        && low.ends_with(".rar")
-        && low[i + 5..low.len() - 4].bytes().all(|b| b.is_ascii_digit())
-    {
-        s = &s[..i];
-    } else if let Some((a, _)) = s.rsplit_once('.').filter(|(a, _)| !a.is_empty()) {
-        s = a;
-        if s.to_lowercase().ends_with(".tar") {
-            s = &s[..s.len() - 4];
-        }
-    }
-    let s = safe_name(s.trim());
-    // Without an extension the folder would have the archive's own name.
-    if s == n { format!("{s} files") } else { s }
 }
 
 /// Picks the folder an "extract here, but tidy" should use: the archive's own

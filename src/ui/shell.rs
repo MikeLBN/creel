@@ -577,6 +577,21 @@ fn set_reg(key: &str, name: &str, value: &str) -> Result<()> {
     }
 }
 
+/// Deletes a key and the ones above it that are empty now.
+fn remove_key(key: &str) {
+    unsafe {
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &hs(key));
+        let mut k = key;
+        while let Some((up, _)) = k.rsplit_once('\\')
+            && up != r"Software\Classes"
+            && up.len() > 16
+        {
+            let _ = SHDeleteEmptyKeyW(HKEY_CURRENT_USER, &hs(up));
+            k = up;
+        }
+    }
+}
+
 fn refresh_shell() {
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
 }
@@ -616,13 +631,76 @@ pub fn menu_target() -> Option<String> {
     }
 }
 
+/// The part that runs in Explorer, for the menu after dragging with the right
+/// button. It lies next to the program while the menu is switched on.
+const MENU_DLL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/menu.dll"));
+/// Also in menu/src/lib.rs.
+const MENU_CLASS: &str = "{6C1F0A5E-2D0B-4F7E-9A43-C7EE1B9D5A21}";
+const DROP_KEYS: [&str; 2] = [r"Software\Classes\Directory\shellex\DragDropHandlers\Creel", r"Software\Classes\Drive\shellex\DragDropHandlers\Creel"];
+
+fn menu_dll() -> PathBuf {
+    std::env::current_exe().unwrap_or_default().with_file_name("CreelMenu.dll")
+}
+
+/// Takes the file away. While Explorer uses it, it can only be renamed; then
+/// a later start deletes it.
+fn drop_menu_dll() {
+    let p = menu_dll();
+    if std::fs::remove_file(&p).is_err() && p.exists() {
+        let n = (1..100).map(|n| p.with_extension(format!("old{n}"))).find(|o| std::fs::remove_file(o).is_ok() || !o.exists());
+        if let Some(n) = n {
+            let _ = std::fs::rename(&p, n);
+        }
+    }
+}
+
+/// Deletes the ones Explorer has let go of.
+pub fn tidy_menu() {
+    let dir = menu_dll();
+    for e in std::fs::read_dir(dir.parent().unwrap_or(Path::new("."))).into_iter().flatten().flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.strip_prefix("CreelMenu.old").is_some_and(|r| r.bytes().all(|b| b.is_ascii_digit())) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Whether Explorer's menus are as this version makes them.
+pub fn menu_current() -> bool {
+    MENU_DLL.is_empty() || std::fs::read(menu_dll()).is_ok_and(|b| b == MENU_DLL)
+}
+
+fn install_drop_menu(on: bool) -> Result<()> {
+    let class = format!(r"Software\Classes\CLSID\{MENU_CLASS}");
+    for k in DROP_KEYS.iter().copied().chain([class.as_str()]) {
+        remove_key(k);
+    }
+    if !on {
+        drop_menu_dll();
+        return Ok(());
+    }
+    if MENU_DLL.is_empty() {
+        return Ok(());
+    }
+    if !menu_current() {
+        drop_menu_dll();
+        std::fs::write(menu_dll(), MENU_DLL).map_err(|e| windows::core::Error::new(E_ACCESSDENIED, e.to_string()))?;
+    }
+    set_reg(&class, "", "Creel")?;
+    set_reg(&class, "Program", &std::env::current_exe().unwrap_or_default().to_string_lossy())?;
+    set_reg(&format!(r"{class}\InprocServer32"), "", &menu_dll().to_string_lossy())?;
+    set_reg(&format!(r"{class}\InprocServer32"), "ThreadingModel", "Apartment")?;
+    for k in DROP_KEYS {
+        set_reg(k, "", MENU_CLASS)?;
+    }
+    Ok(())
+}
+
 pub fn install_menu(on: bool) -> Result<()> {
     let exe = std::env::current_exe().unwrap_or_default();
     let exe = exe.to_string_lossy();
     for (key, archive) in menu_keys() {
-        unsafe {
-            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &hs(&key));
-        }
+        remove_key(&key);
         if !on {
             continue;
         }
@@ -642,8 +720,9 @@ pub fn install_menu(on: bool) -> Result<()> {
             set_reg(&format!(r"{k}\command"), "", &format!("\"{exe}\" {args}"))?;
         }
     }
+    let r = install_drop_menu(on);
     refresh_shell();
-    Ok(())
+    r
 }
 
 /// Lists Creel under "Open with" and in Windows' default apps.

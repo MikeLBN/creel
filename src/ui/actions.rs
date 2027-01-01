@@ -383,10 +383,10 @@ impl Many {
                 let s = Source::file(p)?;
                 let a = w.with_password(&name, |pw| creel_engine::open(&s, pw, &w.ctx))?;
                 let beside = p.parent().unwrap_or(Path::new(".")).to_path_buf();
-                let own = |d: &Path| extract::free_name(&d.join(extract::folder_name(p)));
+                let own = |d: &Path| creel_engine::free_name(&d.join(creel_engine::folder_name(p)));
                 let dest = match to {
                     Into::Folder(d) => d.clone(),
-                    Into::Own(d) => d.join(extract::folder_name(p)),
+                    Into::Own(d) => d.join(creel_engine::folder_name(p)),
                     Into::BesideOwn => own(&beside),
                     Into::Beside if extract::needs_folder(a.entries()) => own(&beside),
                     Into::Beside => beside,
@@ -465,7 +465,7 @@ pub fn extract(app: &'static App) {
         let what = if let [r] = &rows[..] { r.name.clone() } else { counted(rows.len(), "item", "items") };
         (what, Take::rows(app, a, &rows, &loc.path))
     };
-    let own = rows.is_empty().then(|| extract::folder_name(Path::new(&a.name)));
+    let own = rows.is_empty().then(|| creel_engine::folder_name(Path::new(&a.name)));
     let Some(c) = dialogs::extract(app, app.h, &what, &start, own.as_deref()) else { return };
     job::run(
         app,
@@ -481,7 +481,7 @@ pub fn extract_files(app: &'static App, list: Vec<PathBuf>, start: &Path) {
     } else {
         counted(list.len(), "archive", "archives")
     };
-    let own = if let [p] = &list[..] { extract::folder_name(p) } else { "each archive gets its own".into() };
+    let own = if let [p] = &list[..] { creel_engine::folder_name(p) } else { "each archive gets its own".into() };
     let one = list.len() == 1;
     let Some(c) = dialogs::extract(app, owner(app), &what, start, Some(&own)) else { return after(app) };
     // The dialog adds the folder's name; with several, each has another.
@@ -596,34 +596,26 @@ pub fn test(app: &'static App) {
 
 // Making and changing archives.
 
-/// The name an archive of these files gets, without its extension.
-pub fn base_name(list: &[PathBuf]) -> PathBuf {
-    let dir = list[0].parent().unwrap_or(Path::new("C:\\"));
-    let name = match list {
-        [p] if p.is_dir() => p.file_name().map(|n| n.to_string_lossy().into_owned()),
-        [p] => p.file_stem().map(|n| n.to_string_lossy().into_owned()),
-        _ => dir.file_name().map(|n| n.to_string_lossy().into_owned()),
-    };
-    dir.join(name.unwrap_or_else(|| "Archive".into()))
-}
-
 pub fn compress(app: &'static App) {
     let loc = app.loc();
     if let Some(a) = &loc.archive {
         let Some(list) = pick_files(app.h) else { return };
         return add_to(app, a, &loc.path, list);
     }
-    compress_files(app, app.picked_paths());
+    compress_files(app, app.picked_paths(), None);
 }
 
-pub fn compress_files(app: &'static App, list: Vec<PathBuf>) {
+/// Asks how, and suggests a place next to the files or in the folder `to`.
+pub fn compress_files(app: &'static App, list: Vec<PathBuf>, to: Option<&Path>) {
     let what = if let [p] = &list[..] {
         p.file_name().unwrap_or_default().to_string_lossy().into_owned()
     } else {
         counted(list.len(), "item", "items")
     };
     let one = matches!(&list[..], [p] if p.is_file());
-    let Some(c) = dialogs::compress(app, owner(app), &what, &base_name(&list), one) else { return after(app) };
+    let base = creel_engine::base_name(&list);
+    let base = to.map_or(base.clone(), |t| t.join(base.file_name().unwrap_or_default()));
+    let Some(c) = dialogs::compress(app, owner(app), &what, &base, one) else { return after(app) };
     compress_to(app, list, c.dest, c.options, c.delete_after);
 }
 
@@ -765,7 +757,7 @@ fn change(app: &'static App, a: &Rc<Opened>, ch: Changes, title: String, select:
 pub fn new_folder(app: &'static App) {
     let loc = app.loc();
     let Some(name) = dialogs::line(app.h, "New folder", "New folder", "Create") else { return };
-    let name = extract::safe_name(&name);
+    let name = creel_engine::safe_name(&name);
     match &loc.archive {
         Some(a) => {
             let full = if loc.path.is_empty() { name.clone() } else { format!("{}/{name}", loc.path) };
@@ -1014,7 +1006,7 @@ pub fn pass(app: &'static App, d: Dragged, into: Option<Rc<Opened>>, path: &str)
     let take = Take::rows(app, a, &rows, &from.path);
     let what = if let [r] = &rows[..] { r.name.clone() } else { counted(rows.len(), "item", "items") };
     let dest = PathBuf::from(path);
-    let names: Vec<String> = rows.iter().map(|r| extract::safe_name(&r.name)).collect();
+    let names: Vec<String> = rows.iter().map(|r| creel_engine::safe_name(&r.name)).collect();
     job::run(
         app,
         job::about(format!("Extracting {what}"), icons::EXTRACT, from.address(), dest.to_string_lossy()),
@@ -1229,7 +1221,7 @@ pub fn list_menu(app: &'static App, x: i32, y: i32) {
     } else if archives {
         m.item(10, "Extract...\tCtrl+E", true);
         m.item(11, "Extract here", true);
-        let own = if one { format!("Extract to \"{}\"", extract::folder_name(Path::new(&rows[0].name)).replace('&', "&&")) } else { "Extract each to its own folder".into() };
+        let own = if one { format!("Extract to \"{}\"", creel_engine::folder_name(Path::new(&rows[0].name)).replace('&', "&&")) } else { "Extract each to its own folder".into() };
         m.item(12, &own, true);
         m.item(13, "Test\tCtrl+Shift+T", true);
         m.line();

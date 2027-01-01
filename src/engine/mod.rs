@@ -24,6 +24,8 @@ mod hfs;
 mod installer;
 mod iso;
 mod lha;
+mod names;
+pub use names::*;
 mod rar;
 mod sevenz;
 mod simple;
@@ -289,67 +291,6 @@ fn clean_name(s: &str) -> String {
         out.push_str(part);
     }
     out
-}
-
-pub const FORMATS: &[(&str, &[&str])] = &[
-    ("7z", &["7z"]),
-    ("ZIP", &["zip", "zipx", "jar", "xpi", "apk", "cbz", "epub", "docx", "xlsx", "pptx", "odt", "ods", "odp", "nupkg", "vsix", "whl", "appx", "msix", "rmskin", "ipa"]),
-    ("RAR", &["rar", "cbr"]),
-    ("TAR", &["tar", "ova", "gem"]),
-    ("GZIP", &["gz", "tgz"]),
-    ("BZIP2", &["bz2", "tbz2", "tbz"]),
-    ("XZ", &["xz", "txz"]),
-    ("Zstandard", &["zst", "tzst"]),
-    ("LZMA", &["lzma", "tlz"]),
-    ("LZIP", &["lz"]),
-    ("LZ4", &["lz4"]),
-    ("Brotli", &["br"]),
-    ("Compress", &["z", "taz"]),
-    ("CAB", &["cab"]),
-    ("ISO", &["iso", "udf"]),
-    ("WIM", &["wim", "swm"]),
-    ("MSI", &["msi", "msm"]),
-    ("XAR", &["pkg", "mpkg", "xar", "xip"]),
-    ("DMG", &["dmg", "sparseimage"]),
-    ("VHD", &["vhd"]),
-    ("VHDX", &["vhdx"]),
-    ("VMDK", &["vmdk"]),
-    ("VDI", &["vdi"]),
-    ("QCOW2", &["qcow2", "qcow"]),
-    ("Disk image", &["img", "ima"]),
-    ("SquashFS", &["squashfs", "sfs", "snap"]),
-    ("CramFS", &["cramfs"]),
-    ("CHM", &["chm"]),
-    ("LZH", &["lzh", "lha"]),
-    ("ARJ", &["arj"]),
-    ("CPIO", &["cpio"]),
-    ("AR", &["a", "ar", "deb", "lib"]),
-    ("RPM", &["rpm"]),
-    ("Intel HEX", &["ihex", "hex"]),
-];
-
-/// Whether double-clicking a file with this name should look inside it.
-/// Office files and the like are ZIP archives too, but open in their own app.
-pub fn opens_as_archive(name: &str) -> bool {
-    const APPS: &[&str] = &["docx", "xlsx", "pptx", "odt", "ods", "odp", "epub", "a", "lib", "gem", "rmskin", "msix", "appx", "vsix", "chm", "msi", "msm", "hex"];
-    let ext = extension(name);
-    if ext.len() == 3 && ext.bytes().all(|b| b.is_ascii_digit()) {
-        return ext == "001";
-    }
-    !APPS.contains(&ext.as_str()) && FORMATS.iter().any(|(_, e)| e.contains(&ext.as_str()))
-}
-
-/// Whether only the content can tell: files in Mac packages have no ending.
-pub fn may_be_archive(name: &str) -> bool {
-    extension(name).is_empty()
-}
-
-pub fn extension(name: &str) -> String {
-    let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => ext.to_ascii_lowercase(),
-        _ => String::new(),
-    }
 }
 
 /// Opens an archive, going by its content first and its name second.

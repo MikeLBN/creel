@@ -4,8 +4,9 @@ use crate::settings::Settings;
 use crate::ui::actions::{self, Into};
 use crate::ui::{app, model::Loc, net, shell, update, win::*};
 use creel_engine::create::{Format, Options};
-use creel_engine::extract::{Overwrite, free_name};
-use std::path::PathBuf;
+use creel_engine::extract::Overwrite;
+use creel_engine::{base_name, free_name};
+use std::path::{Path, PathBuf};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::System::Threading::*;
@@ -24,6 +25,23 @@ pub fn main() {
     let mut paths: Vec<PathBuf> = rest.iter().map(full).collect();
     let settings = Settings::load();
 
+    if verb == "--menu" {
+        // The same as the switch in Settings.
+        let r = shell::install_menu(rest.first().is_some_and(|r| r == "on"));
+        std::process::exit(if r.is_ok() { 0 } else { 2 });
+    }
+
+    if verb == "--drop" {
+        let Some((does, to, list)) = dropped(rest) else { return };
+        if does != "open" {
+            app::register();
+            app::create(settings, false);
+            app::post(move |a| drop_job(a, &does, &to, list));
+            return app::pump();
+        }
+        paths = list;
+    }
+
     if matches!(verb, "--extract-ask" | "--extract-here" | "--extract-folder" | "--add-ask" | "--add-7z" | "--add-zip") && !paths.is_empty() {
         let Some(all) = collect(verb, paths) else { return };
         app::register();
@@ -33,7 +51,7 @@ pub fn main() {
         return app::pump();
     }
 
-    if verb.is_empty() && settings.on("one_window", true) && !paths.is_empty() {
+    if (verb.is_empty() || verb == "--drop") && settings.on("one_window", true) && !paths.is_empty() {
         if let Some(h) = app::other_window() {
             paths.retain(|p| !app::hand_over(h, p));
             if paths.is_empty() {
@@ -43,9 +61,10 @@ pub fn main() {
     }
     update::tidy();
     actions::tidy();
-    // The program may have been moved since the menu was set up.
+    shell::tidy_menu();
+    // The program may have been moved or updated since the menu was set up.
     let me = std::env::current_exe().unwrap_or_default().to_string_lossy().into_owned();
-    if shell::menu_target().is_some_and(|t| !t.eq_ignore_ascii_case(&me)) {
+    if shell::menu_target().is_some_and(|t| !t.eq_ignore_ascii_case(&me) || !shell::menu_current()) {
         let _ = shell::install_menu(true);
         if shell::open_with_installed() {
             let _ = shell::install_open_with(true);
@@ -103,14 +122,41 @@ fn job(a: &'static app::App, verb: &str, list: Vec<PathBuf>) {
         "--extract-ask" => actions::extract_files(a, list, &dir),
         "--extract-here" => actions::extract_to(a, list, Into::Beside, Overwrite::Ask, false, false),
         "--extract-folder" => actions::extract_to(a, list, Into::BesideOwn, Overwrite::Ask, false, false),
-        "--add-ask" => actions::compress_files(a, list),
-        v => {
-            let (format, ext) = if v == "--add-7z" { (Format::SevenZ, ".7z") } else { (Format::Zip, ".zip") };
-            let mut n = actions::base_name(&list).into_os_string();
-            n.push(ext);
-            actions::compress_to(a, list, free_name(&PathBuf::from(n)), Options { format, ..Default::default() }, false);
-        }
+        "--add-ask" => actions::compress_files(a, list, None),
+        v => pack(a, list, &dir, v == "--add-7z"),
     }
+}
+
+/// What was dragged with the right button, where to, and what to do with it.
+/// It comes in a file, as names with a zero after each.
+fn dropped(rest: &[String]) -> Option<(String, PathBuf, Vec<PathBuf>)> {
+    let [does, list] = rest else { return None };
+    let b = std::fs::read(list).ok()?;
+    let _ = std::fs::remove_file(list);
+    let w: Vec<u16> = b.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+    use std::os::windows::ffi::OsStringExt;
+    let mut names = w.split(|c| *c == 0).filter(|n| !n.is_empty()).map(|n| PathBuf::from(std::ffi::OsString::from_wide(n)));
+    let to = names.next()?;
+    let list: Vec<_> = names.collect();
+    (!list.is_empty()).then(|| (does.clone(), to, list))
+}
+
+fn drop_job(a: &'static app::App, does: &str, to: &Path, list: Vec<PathBuf>) {
+    match does {
+        "extract-ask" => actions::extract_files(a, list, to),
+        "extract-here" => actions::extract_to(a, list, Into::Folder(to.into()), Overwrite::Ask, false, false),
+        "extract-to" => actions::extract_to(a, list, Into::Own(to.into()), Overwrite::Ask, false, false),
+        "add-7z" | "add-zip" => pack(a, list, to, does == "add-7z"),
+        _ => actions::compress_files(a, list, Some(to)),
+    }
+}
+
+/// Makes an archive without asking, under a name that's free.
+fn pack(a: &'static app::App, list: Vec<PathBuf>, to: &Path, seven: bool) {
+    let (format, ext) = if seven { (Format::SevenZ, ".7z") } else { (Format::Zip, ".zip") };
+    let mut n = to.join(base_name(&list).file_name().unwrap_or_default()).into_os_string();
+    n.push(ext);
+    actions::compress_to(a, list, free_name(&PathBuf::from(n)), Options { format, ..Default::default() }, false);
 }
 
 const GATHER: PCWSTR = w!("CreelGather");

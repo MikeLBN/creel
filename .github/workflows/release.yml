@@ -24,7 +24,11 @@ jobs:
       - name: Test
         run: cargo test --release --locked
       - name: Build
-        run: cargo build --release --locked
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p creel-menu
+          $env:CREEL_MENU = "$PWD/target/release/CreelMenu.dll"
+          cargo build --release --locked
       - name: Try the window
         shell: powershell
         run: ./tools/window.ps1

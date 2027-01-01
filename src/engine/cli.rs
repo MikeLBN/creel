@@ -2,7 +2,7 @@
 //! goes through [`Talk`], so a terminal and a window can use the same work.
 
 use super::create::{self, Format, Method};
-use super::extract::{self, BOMB, Choice, Conflict, Overwrite, safe_name};
+use super::extract::{self, BOMB, Choice, Conflict, Overwrite};
 use super::update::{self, Changes};
 use super::*;
 use std::path::PathBuf;
@@ -17,7 +17,8 @@ Commands
   rn   Rename in an archive: rn archive old new [old new...]
   t    Test archives
   x    Extract with folders
-  <path>...   Open folders and archives in the window
+  <path>...        Open folders and archives in the window
+  --menu on|off    Creel in Explorer's menus, as in Settings
 
 Switches
   -o{folder}      Extract to here. * stands for the archive's name
@@ -439,7 +440,7 @@ fn unpack(c: &Command, ctx: &Ctx, talk: &dyn Talk) -> Result<Outcome> {
     each(c, ctx, &mut out, |p, out| {
         let source = Source::file(p)?;
         let dest = match &c.out {
-            Some(o) => full(Path::new(&o.replace('*', &safe_name(&extract::folder_name(p))))),
+            Some(o) => full(Path::new(&o.replace('*', &safe_name(&folder_name(p))))),
             None => full(Path::new(".")),
         };
         talk.route(p, &dest);

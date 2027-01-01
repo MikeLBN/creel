@@ -401,6 +401,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "creel-menu"
+version = "1.0.0"
+dependencies = [
+ "windows",
+ "windows-core",
+ "winresource",
+]
+
+[[package]]
 name = "crossbeam-deque"
 version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"

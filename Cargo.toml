@@ -51,6 +51,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 windows-core = "0.62"
 windows-numerics = "0.3"
 
+[workspace]
+members = ["menu"]
 
 [profile.release]
 opt-level = 3
