@@ -251,8 +251,8 @@ pub fn register() {
             lpfnWndProc: Some(proc),
             hInstance: instance(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap(),
-            hIcon: app_icon(32),
-            hIconSm: app_icon(16),
+            hIcon: app_icon(SM_CXICON),
+            hIconSm: app_icon(SM_CXSMICON),
             lpszClassName: CLASS,
             ..Default::default()
         };

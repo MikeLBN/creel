@@ -581,6 +581,15 @@ fn refresh_shell() {
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
 }
 
+/// Makes Explorer and the taskbar read the program's icon again, which they
+/// otherwise remember from the version before.
+pub fn icon_changed() {
+    if let Ok(exe) = std::env::current_exe() {
+        unsafe { SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, Some(hp(&exe).as_ptr() as _), None) };
+    }
+    refresh_shell();
+}
+
 pub fn menu_installed() -> bool {
     let mut n = 0;
     unsafe {

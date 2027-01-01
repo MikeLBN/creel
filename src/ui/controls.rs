@@ -322,6 +322,7 @@ pub enum Item {
     /// 0 to 1, or below 0 when the end isn't known.
     Bar(R, f32),
     Speed(R, Graph),
+    Picture(Picture, R),
 }
 
 /// Speed over the work done so far, or over time when its end isn't known.
@@ -397,6 +398,7 @@ unsafe extern "system" fn dialog_proc(h: HWND, m: u32, a: WPARAM, b: LPARAM) -> 
                         Item::Field(e, a) => field_frame(p, *a, *e == focus),
                         Item::Icon(i, a, tone) => p.icon(i, a.x, a.y, a.w, tone.color()),
                         Item::Line(y) => p.fill(r(0.0, *y, a.w, 1.0), t.line),
+                        Item::Picture(i, a) => p.picture(i, *a),
                         Item::Speed(a, g) => {
                             p.round(*a, 4.0, t.list);
                             let q = r(a.x + 1.0, a.y + 26.0, a.w - 2.0, a.h - 27.0);
@@ -486,8 +488,8 @@ pub fn register() {
             lpfnWndProc: Some(dialog_proc),
             hInstance: instance(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap(),
-            hIcon: app_icon(32),
-            hIconSm: app_icon(16),
+            hIcon: app_icon(SM_CXICON),
+            hIconSm: app_icon(SM_CXSMICON),
             lpszClassName: CLASS,
             ..Default::default()
         };
@@ -495,8 +497,10 @@ pub fn register() {
     }
 }
 
-pub fn app_icon(size: i32) -> HICON {
+/// The program's icon, drawn for the size that Windows uses with the screen's scaling.
+pub fn app_icon(size: SYSTEM_METRICS_INDEX) -> HICON {
     unsafe {
+        let size = GetSystemMetricsForDpi(size, GetDpiForSystem());
         LoadImageW(Some(instance()), PCWSTR(1 as _), IMAGE_ICON, size, size, LR_DEFAULTCOLOR | LR_SHARED)
             .map(|h| HICON(h.0))
             .unwrap_or_default()

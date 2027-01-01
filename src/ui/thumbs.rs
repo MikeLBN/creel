@@ -353,7 +353,15 @@ fn icon_from(list: i32, i: i32) -> Option<Picture> {
             return None;
         }
         let icon = l.GetIcon(i, ILD_TRANSPARENT.0).ok()?;
+        let p = painted(icon, w, h);
+        let _ = DestroyIcon(icon);
+        p
+    }
+}
 
+/// An icon as a picture.
+pub fn painted(icon: HICON, w: i32, h: i32) -> Option<Picture> {
+    unsafe {
         let info = BITMAPINFO { bmiHeader: header(w, h), ..Default::default() };
         let mut bits = std::ptr::null_mut();
         let dc = CreateCompatibleDC(None);
@@ -368,7 +376,6 @@ fn icon_from(list: i32, i: i32) -> Option<Picture> {
             let _ = DeleteObject(b.into());
         }
         let _ = DeleteDC(dc);
-        let _ = DestroyIcon(icon);
         p
     }
 }

@@ -81,6 +81,10 @@ pub fn main() {
     if verb == "--updated" {
         a.say(format!("Updated to {}", update::VERSION));
     }
+    if a.settings.borrow().text("seen", "") != update::VERSION {
+        a.settings.borrow_mut().set("seen", update::VERSION);
+        shell::icon_changed();
+    }
     update::daily(a);
     app::pump();
 }

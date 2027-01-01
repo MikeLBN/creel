@@ -1,4 +1,4 @@
-# Creel
+# <img src="res/creel.svg" width="40" alt=""> Creel
 
 A file manager for archives on Windows, written in Rust. It opens, makes and changes archives without 7-Zip installed.
 

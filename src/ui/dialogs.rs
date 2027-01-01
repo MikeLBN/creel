@@ -600,12 +600,22 @@ pub fn settings(app: &'static App) {
 }
 
 pub fn about(app: &'static App) {
-    let (w, h) = (460.0, 330.0);
+    let (w, h) = (460.0, 354.0);
     let d = Dialog::new(app.h, "About Creel", (w, h), false);
-    d.text(&format!("Creel {}", super::update::VERSION), r(20.0, 18.0, w - 40.0, 28.0), TITLE, Tone::Normal);
+    let size = (44.0 * d.scale).round() as i32;
+    let icon = unsafe { LoadImageW(Some(instance()), PCWSTR(1 as _), IMAGE_ICON, size, size, LR_DEFAULTCOLOR) };
+    if let Ok(icon) = icon {
+        if let Some(p) = super::thumbs::painted(HICON(icon.0), size, size) {
+            d.add(Item::Picture(p, r(20.0, 16.0, 44.0, 44.0)));
+        }
+        unsafe {
+            let _ = DestroyIcon(HICON(icon.0));
+        }
+    }
+    d.text(&format!("Creel {}", super::update::VERSION), r(76.0, 24.0, w - 96.0, 28.0), TITLE, Tone::Normal);
     d.text(
         "Opens, makes and changes archives.\n\nMade by Claude, directed by MikeLBN. It is provided as it is, without any guarantee, and nobody is liable for what it does.\n\nThe archive formats are read by libraries written in Rust: sevenz-rust2, zip, rars, lzma-rust2, zlib-rs, bzip2, ruzstd, lz4_flex, brotli, tar, delharc and lzxd. The icons are Microsoft's Fluent UI System Icons. The readme lists everything with its license.",
-        r(20.0, 54.0, w - 40.0, 200.0),
+        r(20.0, 78.0, w - 40.0, 200.0),
         BODY.wrap(),
         Tone::Dim,
     );
