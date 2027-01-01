@@ -61,7 +61,7 @@ pub enum Mode {
 fn light(accent: Color) -> Theme {
     Theme {
         dark: false,
-        frame: Color(0xE9ECEF),
+        frame: Color(0xD9DDE1),
         surface: Color(0xF8F9FA),
         list: Color(0xFFFFFF),
         field: Color(0xFFFFFF),

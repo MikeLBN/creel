@@ -1429,8 +1429,9 @@ impl App {
     fn tab_rects(&self) -> Vec<R> {
         let a = area(self.h);
         let n = self.tabs.borrow().len().max(1) as f32;
-        let w = ((a.w - 138.0 - 60.0) / n).clamp(60.0, 220.0);
-        (0..n as usize).map(|i| r(8.0 + i as f32 * w, 6.0, w, TABS_H - 6.0)).collect()
+        let w = ((a.w - 138.0 - 86.0) / n).clamp(60.0, 220.0);
+        // Room for the whole curve of the first one.
+        (0..n as usize).map(|i| r(22.0 + i as f32 * w, 6.0, w, TABS_H - 6.0)).collect()
     }
 
     fn caption_rects(&self) -> [R; 3] {
@@ -1521,11 +1522,11 @@ impl App {
             for (i, q) in t.iter().enumerate() {
                 if q.has(x, y) {
                     let close = q.w > 90.0 || i == self.cur();
-                    return if close && x > q.right() - 30.0 { Hit::CloseTab(i) } else { Hit::Tab(i) };
+                    return if close && x > q.right() - 32.0 { Hit::CloseTab(i) } else { Hit::Tab(i) };
                 }
             }
             if let Some(l) = t.last()
-                && r(l.right() + 6.0, 6.0, 32.0, 30.0).has(x, y)
+                && r(l.right() + 18.0, 6.0, 32.0, 30.0).has(x, y)
             {
                 return Hit::NewTab;
             }
@@ -1668,31 +1669,45 @@ impl App {
             // Tabs.
             let rects = self.tab_rects();
             let cur = self.cur();
+            let over = match hot {
+                Hit::Tab(n) | Hit::CloseTab(n) if n != cur && n < rects.len() => Some(n),
+                _ => None,
+            };
+            // Thin lines between tabs without a shape. The one in use comes
+            // last, so that nothing ever cuts into its curves.
+            for (i, q) in rects.iter().enumerate() {
+                if ![Some(cur), cur.checked_sub(1), over, over.and_then(|n| n.checked_sub(1))].contains(&Some(i)) {
+                    p.fill(r(q.right() - 0.5, q.y + 8.0, 1.0, 18.0), t.frame.mix(t.text, 0.2));
+                }
+            }
+            if let Some(n) = over {
+                p.tab(rects[n], t.frame.mix(t.surface, 0.45), None);
+            }
+            let drop = |i: usize| (self.spot.get() == Some(Spot::Tab(i))).then_some(t.accent);
+            for (i, q) in rects.iter().enumerate() {
+                if i != cur && drop(i).is_some() {
+                    p.tab(*q, t.frame.mix(t.surface, 0.45), drop(i));
+                }
+            }
+            p.tab(rects[cur], t.surface, drop(cur));
             for (i, q) in rects.iter().enumerate() {
                 let tabs = self.tabs.borrow();
                 let tab = &tabs[i];
                 let beside = self.split.get() && i == self.panes[1 - self.pane.get()].tab.get();
-                if i == cur {
-                    p.tab(*q, t.surface);
-                } else if beside {
-                    p.tab(*q, t.frame.mix(t.surface, 0.5));
-                } else {
-                    if matches!(hot, Hit::Tab(n) | Hit::CloseTab(n) if n == i) {
-                        p.round(r(q.x + 2.0, q.y, q.w - 4.0, q.h - 5.0), 6.0, t.frame.mix(t.surface, 0.55));
-                    } else if i + 1 != cur && i + 1 < rects.len() {
-                        p.fill(r(q.right() - 0.5, q.y + 8.0, 1.0, 16.0), t.edge);
-                    }
-                }
-                if self.spot.get() == Some(Spot::Tab(i)) {
-                    p.outline(r(q.x + 2.0, q.y + 1.0, q.w - 4.0, q.h - 5.0), 6.0, t.accent);
-                }
                 let icon = icon_of(&tab.loc);
-                let ink = if i == cur { t.text } else { t.dim };
-                p.icon(icon, q.x + 10.0, q.y + 8.0, 17.0, if i == cur && tab.loc.archive.is_some() { t.accent } else { ink });
+                let ink = if i == cur || beside { t.text } else { t.dim };
+                if beside {
+                    // In the other half of the window.
+                    p.round(r(q.x + 14.0, q.bottom() - 5.0, q.w - 28.0, 2.0), 1.0, t.frame.mix(t.accent, 0.6));
+                }
+                p.icon(icon, q.x + 14.0, q.y + 8.0, 17.0, if i == cur && tab.loc.archive.is_some() { t.accent } else { ink });
                 let close = q.w > 90.0 || i == cur;
-                p.text(&tab.loc.title(), r(q.x + 34.0, q.y, q.w - if close { 64.0 } else { 40.0 }, q.h - 1.0), SMALL, ink);
+                let w = q.w - if close { 70.0 } else { 46.0 };
+                if w > 0.0 {
+                    p.text(&tab.loc.title(), r(q.x + 38.0, q.y, w, q.h - 1.0), SMALL, ink);
+                }
                 if close {
-                    let c = r(q.right() - 28.0, q.y + 6.0, 22.0, 22.0);
+                    let c = r(q.right() - 30.0, q.y + 6.0, 22.0, 22.0);
                     if hot == Hit::CloseTab(i) {
                         p.round(c, 4.0, t.press);
                     }
@@ -1700,7 +1715,7 @@ impl App {
                 }
             }
             if let Some(l) = rects.last() {
-                let q = r(l.right() + 6.0, 6.0, 32.0, 28.0);
+                let q = r(l.right() + 18.0, 6.0, 32.0, 28.0);
                 if hot == Hit::NewTab {
                     p.round(q, 4.0, t.frame.mix(t.surface, 0.7));
                 }

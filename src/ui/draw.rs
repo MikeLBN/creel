@@ -246,6 +246,9 @@ pub fn window(h: HWND, f: impl FnOnce(&Paint, R)) {
     }
 }
 
+/// Width of the curve at the side of a tab.
+pub const TAB_CURVE: f32 = 36.0;
+
 impl Paint {
     fn brush(&self, c: Color, a: f32) -> ID2D1SolidColorBrush {
         unsafe { self.rt.CreateSolidColorBrush(&cf(c, a), None).expect("brush") }
@@ -298,16 +301,31 @@ impl Paint {
             unsafe { self.rt.DrawLine(Vector2 { X: w[0].0, Y: w[0].1 }, Vector2 { X: w[1].0, Y: w[1].1 }, &b, 1.5, None) }
         }
     }
-    /// A tab shape: round on top, flaring out at the bottom.
-    pub fn tab(&self, a: R, c: Color) {
-        let (l, t, rr, b) = (a.x, a.y, a.right(), a.bottom());
-        let q = 8.0;
-        let d = format!(
-            "M{} {b}A{q} {q} 0 0 0 {l} {}V{}A{q} {q} 0 0 1 {} {t}H{}A{q} {q} 0 0 1 {rr} {}V{}A{q} {q} 0 0 0 {} {b}Z",
-            l - q, b - q, t + q, l + q, rr - q, t + q, b - q, rr + q
-        );
-        if let Ok(g) = with(|g| svg_path(&g.d2d, &d)) {
-            unsafe { self.rt.FillGeometry(&g, &self.brush(c, 1.0), None) }
+    /// A tab shape: an S-curve on either side that flows into what is below.
+    /// The curves cross the sides of `a` halfway up and reach beyond them.
+    pub fn tab(&self, a: R, c: Color, line: Option<Color>) {
+        let (mut dx, mut dy) = (96.0, 96.0);
+        unsafe { self.rt.GetDpi(&mut dx, &mut dy) };
+        // A sharp top edge with any scaling.
+        let t = (a.y * dy / 96.0).round() / (dy / 96.0);
+        let (h, b) = (a.bottom() - t, a.bottom());
+        let side = |x: f32, k: f32, up: bool| {
+            let at = |u: f32, v: f32| format!("{:.2} {:.2} ", x + k * (u - 0.5) * TAB_CURVE, t + v * h);
+            if up {
+                format!("C{}{}{}C{}{}{}", at(0.28, 1.0), at(0.42, 0.86), at(0.5, 0.53), at(0.56, 0.24), at(0.62, 0.0), at(1.0, 0.0))
+            } else {
+                format!("C{}{}{}C{}{}{}", at(0.62, 0.0), at(0.56, 0.24), at(0.5, 0.53), at(0.42, 0.86), at(0.28, 1.0), at(0.0, 1.0))
+            }
+        };
+        let (l, r) = (a.x, a.right());
+        let d = format!("M{} {b}{}H{}{}", l - TAB_CURVE / 2.0, side(l, 1.0, true), r - TAB_CURVE / 2.0, side(r, -1.0, false));
+        if let Ok(g) = with(|g| svg_path(&g.d2d, &(d + "Z"))) {
+            unsafe {
+                self.rt.FillGeometry(&g, &self.brush(c, 1.0), None);
+                if let Some(l) = line {
+                    self.rt.DrawGeometry(&g, &self.brush(l, 1.0), 1.5, None);
+                }
+            }
         }
     }
     pub fn clip(&self, a: R, f: impl FnOnce()) {
