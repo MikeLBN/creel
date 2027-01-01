@@ -20,12 +20,12 @@ Get `Creel.exe` from the [latest release](https://github.com/MikeLBN/creel/relea
 - Makes 7z, ZIP, TAR, TAR.GZ, TAR.BZ2 and TAR.XZ archives, with passwords for 7z and ZIP, and in pieces
 - Changes 7z, ZIP and TAR archives: add, rename, delete, new folder. The new archive is checked before it replaces the old one
 - Tests archives and shows checksums
-- Optional entries in Explorer's right-click menu and under "Open with"
+- Optional entries in Explorer's right-click menu, in the menu after dragging with the right button, and under "Open with"
 - Command line switches in 7-Zip's style, without ever opening a console window. For terminals and scripts there is `creelc.exe`, which goes next to `Creel.exe`. [All of them](https://github.com/MikeLBN/creel/wiki/Command-line)
 - Light and dark, following Windows
 - Updates itself from this page
 
-Settings are kept in `Creel.ini` next to the program. The registry is only touched when you turn on the right-click menu or "Open with" in Settings, and turning them off removes everything again.
+Settings are kept in `Creel.ini` next to the program. The registry is only touched when you turn on the right-click menu or "Open with" in Settings, and turning them off removes everything again. The menu after dragging needs `CreelMenu.dll`, which Creel puts next to itself and takes away with the same switch.
 
 ## Formats
 
@@ -82,4 +82,4 @@ The libraries these bring in are listed in `Cargo.lock`.
 
 ## Building
 
-`cargo build --release` on Windows with the Rust tools from rustup.
+On Windows, with the Rust tools from rustup: `cargo build --release -p creel-menu`, then set `CREEL_MENU` to the full path of `target\release\CreelMenu.dll`, then `cargo build --release`. Without the first two steps, only the menu after dragging is missing.
