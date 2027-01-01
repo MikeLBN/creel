@@ -168,7 +168,7 @@ pub fn offer(app: &'static App, r: Release) {
     }
     job::run(
         app,
-        &format!("Updating to {}", r.version),
+        job::about(format!("Updating to {}", r.version), icons::DOWNLOADS, "github.com/MikeLBN/creel", ""),
         move |w| -> Result<()> {
             let path = r.url.strip_prefix("https://github.com").filter(|p| p.starts_with("/MikeLBN/creel/releases/download/"));
             let path = path.ok_or_else(|| Error::Other("The download isn't on the project's page.".into()))?;

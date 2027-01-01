@@ -15,6 +15,7 @@ Get `Creel.exe` from the [latest release](https://github.com/MikeLBN/creel/relea
 - Drags files between tabs and sides: folder to folder copies (with Shift, moves), out of an archive extracts, into an archive adds. Hold them over a tab to bring it up
 - Favorites for folders, shares and archives, by the star, Ctrl+D or dragging them to the left
 - Previews text and pictures inside an archive without unpacking them to disk
+- Shows speed on a graph, time left, files done and the size so far while it works
 - Extracts everything or a selection, by button, copy and paste, or by dragging files out
 - Makes 7z, ZIP, TAR, TAR.GZ, TAR.BZ2 and TAR.XZ archives, with passwords for 7z and ZIP, and in pieces
 - Changes 7z, ZIP and TAR archives: add, rename, delete, new folder. The new archive is checked before it replaces the old one

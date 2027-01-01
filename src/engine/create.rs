@@ -255,6 +255,39 @@ impl Seek for Pieces {
     }
 }
 
+/// Keeps count of how big the archive has become.
+pub(super) struct Counted<'a, W> {
+    pub to: W,
+    at: u64,
+    ctx: &'a Ctx,
+}
+
+impl<'a, W> Counted<'a, W> {
+    pub fn new(to: W, ctx: &'a Ctx) -> Self {
+        Counted { to, at: 0, ctx }
+    }
+}
+
+impl<W: Write> Write for Counted<'_, W> {
+    fn write(&mut self, d: &[u8]) -> io::Result<usize> {
+        let n = self.to.write(d)?;
+        // Going back to fill in a header makes it no bigger.
+        self.at += n as u64;
+        self.ctx.written.fetch_max(self.at, Relaxed);
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.to.flush()
+    }
+}
+
+impl<W: Seek> Seek for Counted<'_, W> {
+    fn seek(&mut self, p: SeekFrom) -> io::Result<u64> {
+        self.at = self.to.seek(p)?;
+        Ok(self.at)
+    }
+}
+
 pub trait WriteSeek: Write + Seek {}
 impl<T: Write + Seek> WriteSeek for T {}
 
@@ -267,7 +300,7 @@ pub fn create(dest: &Path, items: &[Item], opt: &Options, ctx: &Ctx) -> Result<(
         }
         let mut p = Pieces::new(dest, v);
         let r = {
-            let mut b = BufWriter::with_capacity(1 << 20, &mut p);
+            let mut b = BufWriter::with_capacity(1 << 20, Counted::new(&mut p, ctx));
             write(&mut b, items, opt, ctx).and_then(|_| Ok(b.flush()?))
         };
         if r.is_err() {
@@ -279,9 +312,9 @@ pub fn create(dest: &Path, items: &[Item], opt: &Options, ctx: &Ctx) -> Result<(
     let temp = temp_beside(dest);
     let r = (|| {
         let f = File::options().read(true).write(true).create_new(true).open(&temp)?;
-        let mut b = BufWriter::with_capacity(1 << 20, f);
+        let mut b = BufWriter::with_capacity(1 << 20, Counted::new(f, ctx));
         write(&mut b, items, opt, ctx)?;
-        b.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        b.into_inner().map_err(|e| e.into_error())?.to.sync_all()?;
         fs::rename(&temp, dest)?;
         Ok(())
     })();

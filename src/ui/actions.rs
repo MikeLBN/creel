@@ -11,7 +11,7 @@ use super::{dialogs, icons, update as updates};
 use creel_engine::create::{self, Item};
 use creel_engine::extract::{self, BOMB, Overwrite, Report, size_text};
 use creel_engine::update::{Changes, inside};
-use creel_engine::{Archive, Ctx, Error, Result, Source, TestSink, hash, open_path, platform, preview};
+use creel_engine::{Archive, Ctx, Error, Part, Result, Source, TestSink, hash, open_path, platform, preview};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -255,7 +255,8 @@ pub fn open_lent(app: &'static App, a: &Rc<Opened>, row: &Row) {
     let Ok(dir) = temp_dir() else { return problem(app.h, "The file couldn't be opened", "Windows' temporary folder can't be written to.") };
     let take = Take::rows(app, a, std::slice::from_ref(row), &app.loc().path);
     let d2 = dir.clone();
-    let r = job::wait(app, &format!("Opening {}", row.name), move |w| take.run(w, &d2, Overwrite::Rename, false));
+    let about = job::about(format!("Opening {}", row.name), icons::EXTRACT, app.loc().address(), "");
+    let r = job::wait(app, about, move |w| take.run(w, &d2, Overwrite::Rename, false));
     let entry = a.tree.path(row.node);
     let file = std::fs::read_dir(&dir).ok().and_then(|mut d| d.next()).and_then(|e| e.ok()).map(|e| first_file(e.path()));
     match (r, file) {
@@ -395,7 +396,9 @@ impl Many {
     pub fn run(&self, w: &Worker, to: &Into, over: Overwrite, keep: bool) -> Result<(Report, Option<PathBuf>)> {
         let mut all = Report::default();
         let mut last = None;
-        for p in &self.list {
+        let sizes: Vec<f64> = self.list.iter().map(|p| std::fs::metadata(p).map_or(1, |m| m.len().max(1)) as f64).collect();
+        for (n, p) in self.list.iter().enumerate() {
+            w.ctx.next_part(nth(n, &sizes));
             let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
             let one = (|| {
                 let s = Source::file(p)?;
@@ -418,6 +421,7 @@ impl Many {
                     size: s.len()?,
                 };
                 last = Some(dest.clone());
+                w.route(p, &dest);
                 t.run(w, &dest, over, keep)
             })();
             match one {
@@ -434,6 +438,12 @@ impl Many {
         }
         Ok((all, last))
     }
+}
+
+/// The place of archive `n` among others, by their sizes.
+fn nth(n: usize, sizes: &[f64]) -> Part {
+    let all: f64 = sizes.iter().sum();
+    Part { number: n + 1, of: sizes.len(), before: sizes[..n].iter().sum::<f64>() / all, share: if sizes.len() > 1 { sizes[n] / all } else { 1.0 } }
 }
 
 /// Tells how an extraction went. Quiet when all is well.
@@ -486,7 +496,7 @@ pub fn extract(app: &'static App) {
     let Some(c) = dialogs::extract(app, app.h, &what, &start, own.as_deref()) else { return };
     job::run(
         app,
-        &format!("Extracting {what}"),
+        job::about(format!("Extracting {what}"), icons::EXTRACT, loc.address(), c.dest.to_string_lossy()),
         move |w| take.run(w, &c.dest, c.overwrite, c.keep_broken).map(|r| (r, Some(c.dest.clone()))),
         move |app, r| extracted(app, r, c.open_after),
     );
@@ -517,8 +527,10 @@ pub fn extract_to(app: &'static App, list: Vec<PathBuf>, to: Into, over: Overwri
     } else {
         format!("Extracting {} archives", list.len())
     };
+    let to_text = if let Into::Folder(d) | Into::Own(d) = &to { d.to_string_lossy().into_owned() } else { "...".into() };
+    let about = job::about(title, icons::EXTRACT, list[0].to_string_lossy(), to_text).extra(list.len() > 1);
     let many = Many { list, mark };
-    job::run(app, &title, move |w| many.run(w, &to, over, keep), move |app, r| {
+    job::run(app, about, move |w| many.run(w, &to, over, keep), move |app, r| {
         extracted(app, r, open);
         after(app);
     });
@@ -555,7 +567,7 @@ pub fn test(app: &'static App) {
         let t = if rows.is_empty() { Take::all(app, a, vec![true; a.entries.len()]) } else { Take::rows(app, a, &rows, &loc.path) };
         job::run(
             app,
-            &format!("Testing {}", a.name),
+            job::about(format!("Testing {}", a.name), icons::TEST, loc.address(), ""),
             move |w| {
                 let mut bad = vec![];
                 let n = unlocked(w, &t.archive, &t.name, |g| {
@@ -569,12 +581,22 @@ pub fn test(app: &'static App) {
         return;
     }
     let list = app.picked_paths();
+    if list.is_empty() {
+        return;
+    }
+    let title = match &list[..] {
+        [p] => format!("Testing {}", p.file_name().unwrap_or_default().to_string_lossy()),
+        l => format!("Testing {} archives", l.len()),
+    };
     job::run(
         app,
-        "Testing",
+        job::about(title, icons::TEST, list[0].to_string_lossy(), "").extra(list.len() > 1),
         move |w| {
             let (mut n, mut bad) = (0, vec![]);
-            for p in &list {
+            let sizes: Vec<f64> = list.iter().map(|p| std::fs::metadata(p).map_or(1, |m| m.len().max(1)) as f64).collect();
+            for (k, p) in list.iter().enumerate() {
+                w.ctx.next_part(nth(k, &sizes));
+                w.route(p, Path::new(""));
                 let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 let r = w.with_password(&name, |pw| {
                     let mut a = open_path(p, pw, &w.ctx)?;
@@ -636,9 +658,13 @@ pub fn compress_to(app: &'static App, list: Vec<PathBuf>, dest: PathBuf, opt: cr
     let name = dest.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let shown = if opt.volume.is_some() { create::Pieces::path(&dest, 0) } else { dest.clone() };
     let list2 = list.clone();
+    let from = match &list[..] {
+        [p] => p.to_string_lossy().into_owned(),
+        l => l[0].parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+    };
     job::run(
         app,
-        &format!("Compressing to {name}"),
+        job::about(format!("Compressing to {name}"), icons::COMPRESS, from, dest.to_string_lossy()).extra(true),
         move |w| {
             let mut notes = vec![];
             if let Some(d) = dest.parent() {
@@ -735,9 +761,14 @@ fn change(app: &'static App, a: &Rc<Opened>, ch: Changes, title: String, select:
     let k = key(a);
     let shared = a.archive.clone();
     let level = 5;
+    let icon = match &ch {
+        c if !c.add.is_empty() => icons::ADD_FILES,
+        c if !c.rename.is_empty() => icons::RENAME,
+        _ => icons::DELETE,
+    };
     job::run(
         app,
-        &title,
+        job::about(title, icon, path.to_string_lossy(), "").extra(true),
         move |w| {
             // Holds the archive, so that nothing reads it while it changes.
             let g = lock(&shared);
@@ -894,7 +925,7 @@ pub fn end_rename(app: &'static App, i: usize, name: &str) {
 fn lend(app: &'static App, a: &Rc<Opened>, rows: &[Row], base: &str, dir: &Path, title: &str) -> bool {
     let take = Take::rows(app, a, rows, base);
     let d = dir.to_path_buf();
-    match job::wait(app, title, move |w| take.run(w, &d, Overwrite::Rename, false)) {
+    match job::wait(app, job::about(title, icons::EXTRACT, app.loc().address(), ""), move |w| take.run(w, &d, Overwrite::Rename, false)) {
         Some(Ok(r)) if r.problems.is_empty() => true,
         Some(Ok(r)) => {
             dialogs::report(app.h, &counted(r.problems.len(), "item didn't come out as stored", "items didn't come out as stored"), "The others were passed on.", &r.problems, false);
@@ -1013,7 +1044,7 @@ pub fn pass(app: &'static App, d: Dragged, into: Option<Rc<Opened>>, path: &str)
     let names: Vec<String> = rows.iter().map(|r| extract::safe_name(&r.name)).collect();
     job::run(
         app,
-        &format!("Extracting {what}"),
+        job::about(format!("Extracting {what}"), icons::EXTRACT, from.address(), dest.to_string_lossy()),
         move |w| take.run(w, &dest, Overwrite::Ask, false).map(|r| (r, dest.clone())),
         move |app, r| {
             if let Some(Ok((_, d))) = &r {
@@ -1123,7 +1154,7 @@ fn checksums(app: &'static App) {
     let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
     job::run(
         app,
-        &format!("Checksums of {name}"),
+        job::about(format!("Checksums of {name}"), icons::HASH, p.to_string_lossy(), ""),
         move |w| {
             w.ctx.total.store(std::fs::metadata(&p)?.len(), Relaxed);
             hash::file(&p, &w.ctx)

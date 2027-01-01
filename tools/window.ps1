@@ -193,3 +193,27 @@ Start-Sleep 1; Shoot $h buttons; Tell buttons
 $ini = Get-Content C:\Creel\Creel.ini
 if ($ini -notcontains 'sidebar=0' -or $ini -contains 'thumbs=1') { throw "The buttons did nothing: $ini" }
 "The buttons in the status bar work"
+
+# The progress window while packing and unpacking.
+New-Item -ItemType Directory -Force C:\Big\Footage | Out-Null
+$x = New-Object Random 3
+foreach ($i in 1..60) {
+  $f = [IO.File]::Create(("C:\Big\Footage\Clip {0:000}.mov" -f $i))
+  foreach ($j in 1..$x.Next(4, 14)) {
+    $b = New-Object byte[] 700000
+    if ($x.Next(100) -lt 45) { $b = [Text.Encoding]::ASCII.GetBytes([Convert]::ToBase64String($b[0..99999]) + (-join (1..60000 | % { [char]$x.Next(97, 123) }))) } else { $x.NextBytes($b) }
+    $f.Write($b, 0, $b.Length)
+  }
+  $f.Close()
+}
+foreach ($t in @(@(1, 'packing', @('--add-7z', 'C:\Big\Footage'), 7), @(2, 'unpacking', @('--extract-folder', 'C:\Big\Footage.7z', 'C:\Big\More.7z', 'C:\Big\Last.7z'), 2))) {
+  "[Creel]`r`ntheme=$($t[0])" | Set-Content C:\Creel\Creel.ini
+  $p = Start-Process C:\Creel\Creel.exe $t[2] -PassThru
+  Start-Sleep $t[3]; $p.Refresh()
+  "$($t[1]): $($p.MainWindowTitle)"
+  if ($p.MainWindowTitle -notmatch '^\d+% ') { throw "No progress in the title: $($p.MainWindowTitle)" }
+  Shoot $p.MainWindowHandle $t[1]; Tell $t[1]
+  if (-not $p.WaitForExit(120000)) { throw "$($t[1]) didn't end" }
+  if ($t[1] -eq 'packing') { Copy-Item C:\Big\Footage.7z C:\Big\More.7z; Copy-Item C:\Big\Footage.7z C:\Big\Last.7z }
+}
+if ((Get-ChildItem C:\Big -Recurse -Filter *.mov).Count -ne 240) { throw "Not all files came out" }

@@ -33,7 +33,16 @@ fn unpack(archive: &Path, to: &Path) -> Result<Report> {
     let want = vec![true; a.entries().len()];
     let mut opt = extract::Options::new(to);
     opt.overwrite = Overwrite::Replace;
-    extract(&mut *a, &want, &opt, &ctx, &mut |_| Choice::Cancel, fs::metadata(archive)?.len())
+    let r = extract(&mut *a, &want, &opt, &ctx, &mut |_| Choice::Cancel, fs::metadata(archive)?.len())?;
+    if r.problems.is_empty() {
+        // The progress window shows these.
+        let n = |v: &std::sync::atomic::AtomicU64| v.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(n(&ctx.files_done), n(&ctx.files_total), "{}", archive.display());
+        if a.entries().iter().all(|e| e.size.is_some()) {
+            assert_eq!(n(&ctx.done), n(&ctx.total), "{}", archive.display());
+        }
+    }
+    Ok(r)
 }
 
 /// The samples, unpacked once for all tests by the program itself.

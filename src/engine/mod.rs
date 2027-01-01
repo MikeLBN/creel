@@ -152,11 +152,37 @@ pub struct Ctx {
     pub files_done: AtomicU64,
     pub files_total: AtomicU64,
     pub current: Mutex<String>,
+    /// Size of the archive being written.
+    pub written: AtomicU64,
+    pub part: Mutex<Part>,
+}
+
+/// One of several things done in a row, each with its own progress.
+#[derive(Clone, Copy, Default)]
+pub struct Part {
+    pub number: usize,
+    pub of: usize,
+    /// How much of the whole lay before it, and how much it is, 0 to 1.
+    pub before: f64,
+    pub share: f64,
 }
 
 impl Ctx {
     pub fn check(&self) -> Result<()> {
         if self.cancel.load(Relaxed) { Err(Error::Cancelled) } else { Ok(()) }
+    }
+    /// Starts counting from zero, `bytes` being all there is to do.
+    fn begin(&self, bytes: u64, files: u64) {
+        self.done.store(0, Relaxed);
+        self.files_done.store(0, Relaxed);
+        self.total.store(bytes, Relaxed);
+        self.files_total.store(files, Relaxed);
+    }
+    /// Goes on to the next of several parts.
+    pub fn next_part(&self, p: Part) {
+        let mut g = self.part.lock().unwrap_or_else(|e| e.into_inner());
+        self.begin(0, 0);
+        *g = p;
     }
     pub fn add(&self, n: u64) {
         self.done.fetch_add(n, Relaxed);
@@ -237,8 +263,7 @@ fn plan(entries: &[Entry], want: &[bool], ctx: &Ctx) {
         bytes = bytes.saturating_add(e.size.unwrap_or(0));
         files += 1;
     }
-    ctx.total.store(bytes, Relaxed);
-    ctx.files_total.store(files, Relaxed);
+    ctx.begin(bytes, files);
 }
 
 /// Turns a name from an archive into the form [`Entry::path`] promises.

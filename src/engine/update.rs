@@ -53,20 +53,21 @@ pub fn apply(path: &Path, password: Option<&str>, changes: &Changes, opt: &Optio
     let format = old.info().format.clone();
     drop(old);
 
-    ctx.done.store(0, Relaxed);
+    let step = |number| ctx.next_part(Part { number, of: 2, before: 0.0, share: 1.0 });
+    step(1);
     let temp = create::temp_beside(path);
     let res = (|| {
         let f = File::options().read(true).write(true).create_new(true).open(&temp)?;
-        let mut out = BufWriter::with_capacity(1 << 20, f);
+        let mut out = BufWriter::with_capacity(1 << 20, create::Counted::new(f, ctx));
         match format.as_str() {
             "7z" => rewrite_7z(&source, password, &ch, &opt, &mut out, ctx)?,
             "ZIP" => rewrite_zip(&source, password, &ch, &opt, &mut out, ctx)?,
             _ => rewrite_tar(&source, &ch, &opt, &mut out, ctx)?,
         }
-        out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        out.into_inner().map_err(|e| e.into_error())?.to.sync_all()?;
 
         ctx.name("Testing the new archive");
-        ctx.done.store(0, Relaxed);
+        step(2);
         let mut check = open_path(&temp, password, ctx)?;
         if check.entries().len() != expected {
             return Err(Error::Other(format!(

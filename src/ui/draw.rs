@@ -282,6 +282,22 @@ impl Paint {
             self.rt.SetTransform(&Matrix3x2::identity());
         }
     }
+    /// A line through the points, and the room between it and `floor`, tinted.
+    pub fn hill(&self, l: &[(f32, f32)], floor: f32, c: Color) {
+        let (Some(a), Some(z)) = (l.first(), l.last()) else { return };
+        let mut d = format!("M{} {floor}", a.0);
+        for (x, y) in l {
+            d += &format!("L{x:.1} {y:.1}");
+        }
+        d += &format!("L{} {floor}Z", z.0);
+        if let Ok(g) = with(|g| svg_path(&g.d2d, &d)) {
+            unsafe { self.rt.FillGeometry(&g, &self.brush(c, 0.22), None) }
+        }
+        let b = self.brush(c, 1.0);
+        for w in l.windows(2) {
+            unsafe { self.rt.DrawLine(Vector2 { X: w[0].0, Y: w[0].1 }, Vector2 { X: w[1].0, Y: w[1].1 }, &b, 1.5, None) }
+        }
+    }
     /// A tab shape: round on top, flaring out at the bottom.
     pub fn tab(&self, a: R, c: Color) {
         let (l, t, rr, b) = (a.x, a.y, a.right(), a.bottom());

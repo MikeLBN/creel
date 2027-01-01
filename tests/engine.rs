@@ -281,6 +281,10 @@ fn makes_archives_7zip_accepts() {
         assert!(notes.is_empty());
         let p = d.0.join(name);
         create::create(&p, &items, opt, &ctx).unwrap_or_else(|e| panic!("{name}: {e}"));
+        // The progress window shows these.
+        let n = |v: &std::sync::atomic::AtomicU64| v.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!((n(&ctx.files_done), n(&ctx.done)), (n(&ctx.files_total), n(&ctx.total)), "{name}");
+        assert!(n(&ctx.written).abs_diff(fs::metadata(&p).unwrap().len()) < 100, "{name}");
         let pw = opt.password.as_deref();
         check(&p, &s, pw);
         if let Some(z) = seven_zip() {

@@ -171,6 +171,7 @@ impl Archive for SevenZ {
         // Unpacking a solid block means unpacking all of it up to the last
         // file wanted, so that is what the progress bar counts.
         let mut last = vec![None; self.inner.blocks.len()];
+        ctx.begin(0, want.iter().filter(|w| **w).count() as u64);
         for (i, _) in want.iter().enumerate().filter(|(_, w)| **w) {
             match map.file_block_index[i] {
                 Some(b) => last[b] = Some(i),
@@ -188,7 +189,6 @@ impl Archive for SevenZ {
             }
         }
         ctx.total.store(total, Relaxed);
-        ctx.files_total.store(want.iter().filter(|w| **w).count() as u64, Relaxed);
 
         let has_pw = self.password.as_ref().is_some_and(|p| !p.is_empty());
         let pw = self.sz_password();
