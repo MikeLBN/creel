@@ -4,7 +4,7 @@ A file manager for archives on Windows, written in Rust. It opens, makes and cha
 
 ![The main window](docs/window.png)
 
-Get `Creel.exe` from the [latest release](https://github.com/MikeLBN/creel/releases/latest). It is one file with no installer.
+Get `Creel.exe` from the [latest release](https://github.com/MikeLBN/creel/releases/latest). It is one file with no installer. Website: [mikelbn.github.io/creel](https://mikelbn.github.io/creel/). Help: [the wiki](https://github.com/MikeLBN/creel/wiki).
 
 ## What it does
 
@@ -21,6 +21,7 @@ Get `Creel.exe` from the [latest release](https://github.com/MikeLBN/creel/relea
 - Changes 7z, ZIP and TAR archives: add, rename, delete, new folder. The new archive is checked before it replaces the old one
 - Tests archives and shows checksums
 - Optional entries in Explorer's right-click menu and under "Open with"
+- Command line switches in 7-Zip's style, without ever opening a console window. For terminals and scripts there is `creelc.exe`, which goes next to `Creel.exe`. [All of them](https://github.com/MikeLBN/creel/wiki/Command-line)
 - Light and dark, following Windows
 - Updates itself from this page
 

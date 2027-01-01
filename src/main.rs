@@ -1,6 +1,8 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod console;
+#[cfg(windows)]
 mod settings;
 #[cfg(windows)]
 mod start;

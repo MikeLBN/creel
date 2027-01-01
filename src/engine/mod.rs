@@ -2,6 +2,7 @@
 //! format is read by code written in Rust, but for Zstandard inside 7z, which
 //! goes through the reference library.
 
+pub mod cli;
 pub mod create;
 pub mod extract;
 pub mod hash;
@@ -165,6 +166,14 @@ pub struct Part {
     /// How much of the whole lay before it, and how much it is, 0 to 1.
     pub before: f64,
     pub share: f64,
+}
+
+impl Part {
+    /// The place of archive `n` among others, by their sizes.
+    pub fn nth(n: usize, sizes: &[f64]) -> Part {
+        let all: f64 = sizes.iter().sum();
+        Part { number: n + 1, of: sizes.len(), before: sizes[..n].iter().sum::<f64>() / all, share: if sizes.len() > 1 { sizes[n] / all } else { 1.0 } }
+    }
 }
 
 impl Ctx {

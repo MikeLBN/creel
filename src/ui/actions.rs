@@ -371,43 +371,22 @@ pub enum Into {
     BesideOwn,
 }
 
-pub fn folder_name(p: &Path) -> String {
-    let n = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let mut s = n.as_str();
-    s = s.strip_suffix(".001").unwrap_or(s);
-    let low = s.to_lowercase();
-    if let Some(i) = low.rfind(".part")
-        && low.ends_with(".rar")
-        && low[i + 5..low.len() - 4].bytes().all(|b| b.is_ascii_digit())
-    {
-        s = &s[..i];
-    } else if let Some((a, _)) = s.rsplit_once('.').filter(|(a, _)| !a.is_empty()) {
-        s = a;
-        if s.to_lowercase().ends_with(".tar") {
-            s = &s[..s.len() - 4];
-        }
-    }
-    let s = extract::safe_name(s.trim());
-    // Without an extension the folder would have the archive's own name.
-    if s == n { format!("{s} files") } else { s }
-}
-
 impl Many {
     pub fn run(&self, w: &Worker, to: &Into, over: Overwrite, keep: bool) -> Result<(Report, Option<PathBuf>)> {
         let mut all = Report::default();
         let mut last = None;
         let sizes: Vec<f64> = self.list.iter().map(|p| std::fs::metadata(p).map_or(1, |m| m.len().max(1)) as f64).collect();
         for (n, p) in self.list.iter().enumerate() {
-            w.ctx.next_part(nth(n, &sizes));
+            w.ctx.next_part(Part::nth(n, &sizes));
             let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
             let one = (|| {
                 let s = Source::file(p)?;
                 let a = w.with_password(&name, |pw| creel_engine::open(&s, pw, &w.ctx))?;
                 let beside = p.parent().unwrap_or(Path::new(".")).to_path_buf();
-                let own = |d: &Path| extract::free_name(&d.join(folder_name(p)));
+                let own = |d: &Path| extract::free_name(&d.join(extract::folder_name(p)));
                 let dest = match to {
                     Into::Folder(d) => d.clone(),
-                    Into::Own(d) => d.join(folder_name(p)),
+                    Into::Own(d) => d.join(extract::folder_name(p)),
                     Into::BesideOwn => own(&beside),
                     Into::Beside if extract::needs_folder(a.entries()) => own(&beside),
                     Into::Beside => beside,
@@ -438,12 +417,6 @@ impl Many {
         }
         Ok((all, last))
     }
-}
-
-/// The place of archive `n` among others, by their sizes.
-fn nth(n: usize, sizes: &[f64]) -> Part {
-    let all: f64 = sizes.iter().sum();
-    Part { number: n + 1, of: sizes.len(), before: sizes[..n].iter().sum::<f64>() / all, share: if sizes.len() > 1 { sizes[n] / all } else { 1.0 } }
 }
 
 /// Tells how an extraction went. Quiet when all is well.
@@ -492,7 +465,7 @@ pub fn extract(app: &'static App) {
         let what = if let [r] = &rows[..] { r.name.clone() } else { counted(rows.len(), "item", "items") };
         (what, Take::rows(app, a, &rows, &loc.path))
     };
-    let own = rows.is_empty().then(|| folder_name(Path::new(&a.name)));
+    let own = rows.is_empty().then(|| extract::folder_name(Path::new(&a.name)));
     let Some(c) = dialogs::extract(app, app.h, &what, &start, own.as_deref()) else { return };
     job::run(
         app,
@@ -508,7 +481,7 @@ pub fn extract_files(app: &'static App, list: Vec<PathBuf>, start: &Path) {
     } else {
         counted(list.len(), "archive", "archives")
     };
-    let own = if let [p] = &list[..] { folder_name(p) } else { "each archive gets its own".into() };
+    let own = if let [p] = &list[..] { extract::folder_name(p) } else { "each archive gets its own".into() };
     let one = list.len() == 1;
     let Some(c) = dialogs::extract(app, owner(app), &what, start, Some(&own)) else { return after(app) };
     // The dialog adds the folder's name; with several, each has another.
@@ -595,7 +568,7 @@ pub fn test(app: &'static App) {
             let (mut n, mut bad) = (0, vec![]);
             let sizes: Vec<f64> = list.iter().map(|p| std::fs::metadata(p).map_or(1, |m| m.len().max(1)) as f64).collect();
             for (k, p) in list.iter().enumerate() {
-                w.ctx.next_part(nth(k, &sizes));
+                w.ctx.next_part(Part::nth(k, &sizes));
                 w.route(p, Path::new(""));
                 let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 let r = w.with_password(&name, |pw| {
@@ -1256,7 +1229,7 @@ pub fn list_menu(app: &'static App, x: i32, y: i32) {
     } else if archives {
         m.item(10, "Extract...\tCtrl+E", true);
         m.item(11, "Extract here", true);
-        let own = if one { format!("Extract to \"{}\"", folder_name(Path::new(&rows[0].name)).replace('&', "&&")) } else { "Extract each to its own folder".into() };
+        let own = if one { format!("Extract to \"{}\"", extract::folder_name(Path::new(&rows[0].name)).replace('&', "&&")) } else { "Extract each to its own folder".into() };
         m.item(12, &own, true);
         m.item(13, "Test\tCtrl+Shift+T", true);
         m.line();

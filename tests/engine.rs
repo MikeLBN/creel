@@ -654,3 +654,110 @@ fn opens_rar() {
     println!("{ok} fine\n{}", failed.join("\n"));
     std::io::stdout().flush().unwrap();
 }
+
+/// Answers nothing, or always the same.
+struct Nobody(Option<Choice>, std::cell::RefCell<String>);
+impl cli::Talk for Nobody {
+    fn can_ask(&self) -> bool {
+        self.0.is_some()
+    }
+    fn conflict(&self, _: &Conflict) -> Choice {
+        self.0.unwrap()
+    }
+    fn password(&self, _: &str, _: bool) -> Option<String> {
+        None
+    }
+    fn sure(&self, _: &str) -> bool {
+        false
+    }
+    fn print(&self, line: &str) {
+        *self.1.borrow_mut() += &format!("{line}\n");
+    }
+    fn route(&self, _: &Path, _: &Path) {}
+}
+
+#[test]
+fn command_lines() {
+    let d = Dir::new("cli");
+    let s = sample(&d.0);
+    let at = |p: &str| d.0.join(p).to_string_lossy().into_owned();
+    let go = |args: &[&str], answer| {
+        let args: Vec<String> = args.iter().map(|a| a.replace('~', &d.0.to_string_lossy())).collect();
+        let t = Nobody(answer, Default::default());
+        match cli::parse(&args) {
+            Ok(c) => {
+                let o = cli::run(&c, &Ctx::default(), &t);
+                (o.code, format!("{}{}{:?}", t.1.take(), o.text, o.notes))
+            }
+            Err(e) => (7, e),
+        }
+    };
+    let ok = |args: &[&str]| {
+        let (code, text) = go(args, None);
+        assert_eq!(code, 0, "{args:?}: {text}");
+        text
+    };
+    for (name, more) in [("a.7z", "-mx=1"), ("a.zip", "-mm=deflate"), ("a.tar.gz", "-bd"), ("secret.7z", "-pÄb c"), ("secret.zip", "-pÄb c")] {
+        let (a, pw) = (format!("~/{name}"), if name.starts_with('s') { "-pÄb c" } else { "-bd" });
+        ok(&["a", more, "-mhe", &a, "~/sample"]);
+        ok(&["t", &a, pw]);
+        ok(&["x", &a, pw, &format!("-o~/out/{name}")]);
+        same(&s, &d.0.join(format!("out/{name}/sample")));
+        if name.starts_with('s') {
+            assert_eq!(go(&["x", &a, "-o~/none"], None).0, 2, "no password");
+            assert_eq!(go(&["x", &a, "-pwrong", "-o~/none"], None).0, 2, "wrong password");
+        }
+    }
+    // Every archive into a folder of its own name.
+    ok(&["x", "~/*.zip", "-o~/all/*", "-pÄb c"]);
+    same(&s, &d.0.join("all/a/sample"));
+    same(&s, &d.0.join("all/secret/sample"));
+
+    // Nothing that is there gets lost without being told so.
+    let f = d.0.join("out/a.7z/sample/hello.txt");
+    fs::write(&f, "mine").unwrap();
+    let (code, text) = go(&["x", "~/a.7z", "-o~/out/a.7z"], None);
+    assert!(code == 1 && text.contains("-aoa"), "{text}");
+    ok(&["x", "~/a.7z", "-o~/out/a.7z", "-aos"]);
+    assert_eq!(go(&["x", "~/a.7z", "-o~/out/a.7z"], Some(Choice::Cancel)).0, 255);
+    assert_eq!(fs::read(&f).unwrap(), b"mine");
+    ok(&["x", "~/a.7z", "-o~/out/a.7z", "HELLO*", "-aou"]);
+    assert_eq!(fs::read_dir(f.parent().unwrap()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("hello")).count(), 2);
+    ok(&["x", "~/a.7z", "-o~/out/a.7z", "-y"]);
+    assert_eq!(fs::read(&f).unwrap(), b"Hello, world.\r\n");
+
+    // Picking, leaving out, and no folders.
+    ok(&["e", "~/a.zip", "-o~/flat", "*.csv", "er", "-x!noise.*"]);
+    assert_eq!(tree(&d.0.join("flat")).keys().cloned().collect::<Vec<_>>(), ["numbers.csv"]);
+    assert_eq!(go(&["x", "~/a.zip", "nope", "-o~/flat"], None).0, 2);
+
+    // Into an archive that is there, out of it, and new names.
+    ok(&["a", "~/a.zip", "-r", "~/sample/*.csv"]);
+    ok(&["d", "~/a.zip", "sample/deep"]);
+    ok(&["rn", "~/a.zip", "sample/hello.txt", "sample/bye.txt"]);
+    let l = ok(&["l", "-ba", "~/a.zip"]).replace('\\', "/");
+    assert!(l.contains(" deep/numbers.csv") && l.contains("sample/bye.txt") && !l.contains("program.exe") && !l.contains("hello"), "{l}");
+    assert!(ok(&["l", "-slt", "~/a.zip"]).contains("Size = 15\n"));
+    assert_eq!(go(&["a", "~/a.tar.gz", "~/sample"], None).0, 2, "can't add to this");
+
+    // Pieces, a list of names, a single file, and what is missing.
+    fs::write(d.0.join("list.txt"), format!("\u{feff}{}\r\n\r\n{}\r\n", at("sample/hello.txt"), at("nowhere.txt"))).unwrap();
+    let (code, text) = go(&["a", "~/part.7z", "-v100k", "~/sample", "@~/list.txt"], None);
+    assert!(code == 1 && text.contains("nowhere.txt"), "{text}");
+    ok(&["t", "~/part.7z.001"]);
+    ok(&["a", "-txz", "~/one.xz", "~/sample/hello.txt"]);
+
+    // Damage shows in the exit code.
+    let mut b = fs::read(at("a.7z")).unwrap();
+    let n = b.len() / 3;
+    b[n] ^= 0xFF;
+    fs::write(at("bad.7z"), b).unwrap();
+    assert_eq!(go(&["t", "~/bad.7z"], None).0, 2);
+    assert_eq!(go(&["x", "~/bad.7z", "-o~/bad"], None).0, 2);
+    assert_eq!(go(&["t", "~/*.7z"], None).0, 2, "one bad, one locked, the rest fine");
+
+    for bad in [&["x", "~/none.7z"][..], &["x"], &["a", "~/b.7z"], &["a", "~/b.rar", "~/sample"], &["l", "~/a.7z", "-zz"], &["a", "-tfoo", "~/b", "~/sample"], &["rn", "~/a.7z", "x"]] {
+        assert_eq!(go(bad, None).0, 7, "{bad:?}");
+    }
+    assert!(!cli::is_command(&["x".into()]) && !cli::is_command(&["C:\\a.zip".into(), "b".into()]) && cli::is_command(&["X".into(), "b".into()]));
+}

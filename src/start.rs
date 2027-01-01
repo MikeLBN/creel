@@ -12,11 +12,10 @@ use windows::Win32::System::Threading::*;
 
 pub fn main() {
     let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
-    unsafe {
-        let _ = OleInitialize(None);
-        let c = INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES | ICC_BAR_CLASSES };
-        let _ = InitCommonControlsEx(&c);
+    if creel_engine::cli::is_command(&args) {
+        std::process::exit(crate::console::main(&args));
     }
+    prepare();
     let (verb, rest) = match args.split_first() {
         Some((v, rest)) if v.starts_with("--") => (v.as_str(), rest),
         _ => ("", &args[..]),
@@ -87,6 +86,15 @@ pub fn main() {
     }
     update::daily(a);
     app::pump();
+}
+
+/// What windows need before the first one opens.
+pub fn prepare() {
+    unsafe {
+        let _ = OleInitialize(None);
+        let c = INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES | ICC_BAR_CLASSES };
+        let _ = InitCommonControlsEx(&c);
+    }
 }
 
 fn job(a: &'static app::App, verb: &str, list: Vec<PathBuf>) {

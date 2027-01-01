@@ -521,6 +521,28 @@ impl Sink for Writer<'_> {
     }
 }
 
+/// The name of the folder an archive is unpacked into.
+pub fn folder_name(p: &Path) -> String {
+    let n = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let mut s = n.as_str();
+    s = s.strip_suffix(".001").unwrap_or(s);
+    let low = s.to_lowercase();
+    if let Some(i) = low.rfind(".part")
+        && low.ends_with(".rar")
+        && low[i + 5..low.len() - 4].bytes().all(|b| b.is_ascii_digit())
+    {
+        s = &s[..i];
+    } else if let Some((a, _)) = s.rsplit_once('.').filter(|(a, _)| !a.is_empty()) {
+        s = a;
+        if s.to_lowercase().ends_with(".tar") {
+            s = &s[..s.len() - 4];
+        }
+    }
+    let s = safe_name(s.trim());
+    // Without an extension the folder would have the archive's own name.
+    if s == n { format!("{s} files") } else { s }
+}
+
 /// Picks the folder an "extract here, but tidy" should use: the archive's own
 /// single top folder when it has one, else a new folder named after it.
 pub fn needs_folder(entries: &[Entry]) -> bool {

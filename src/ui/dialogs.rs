@@ -2,13 +2,13 @@
 
 use super::app::App;
 use super::controls::*;
-use super::draw::{self, *};
+use super::draw::*;
 use super::icons;
 use super::shell;
 use super::win::*;
 use creel_engine::create::{Format, Method};
 use creel_engine::extract::{Choice, Overwrite, size_text};
-use creel_engine::{Entry, TarCodec, create, extract, platform};
+use creel_engine::{Entry, TarCodec, create, platform};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -17,14 +17,6 @@ fn ok_cancel(d: &Dialog, ok: &str, w: f32, h: f32) -> HWND {
     let b = d.button(IDOK.0, ok, None, Kind::Primary, r(w - 230.0, h - 48.0, 110.0, 32.0));
     d.button(IDCANCEL.0, "Cancel", None, Kind::Standard, r(w - 112.0, h - 48.0, 92.0, 32.0));
     b
-}
-
-fn plain(d: &Rc<Dialog>) {
-    *d.on.borrow_mut() = Some(Box::new(|d, id, code| {
-        if code == 0 && (id == IDOK.0 || id == IDCANCEL.0) {
-            d.close(id);
-        }
-    }));
 }
 
 /// The eye button that shows what was typed.
