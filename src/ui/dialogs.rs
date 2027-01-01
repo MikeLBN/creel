@@ -525,7 +525,7 @@ pub fn settings(app: &'static App) {
     let mark = d.check(13, "Pass the \"downloaded from the internet\" mark on to extracted files", get("mark", true), r(20.0, 164.0, w - 40.0, 26.0));
     d.add(Item::Line(204.0));
     d.text("In Windows", r(20.0, 214.0, 300.0, 22.0), STRONG, Tone::Normal);
-    let menu = d.check(14, "Creel in Explorer's right-click menu", shell::menu_installed(), r(20.0, 242.0, w - 40.0, 26.0));
+    let menu = d.check(14, "Creel in Explorer's right-click and right-drag menus", shell::menu_installed(), r(20.0, 242.0, w - 40.0, 26.0));
     let with = d.check(15, "Creel under \"Open with\" and in the default apps", shell::open_with_installed(), r(20.0, 272.0, w - 40.0, 26.0));
     d.text(
         "These two write to your user's part of the registry, and unticking them takes it all out again. Everything else stays in Creel.ini next to the program.",
