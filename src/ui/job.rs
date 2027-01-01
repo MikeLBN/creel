@@ -230,6 +230,9 @@ impl From<&String> for About {
     }
 }
 
+/// Seconds from one edge of the speed graph to the other.
+const GRAPH_TIME: f64 = 30.0;
+
 /// Turns what the work has counted into speed and time left.
 #[derive(Default)]
 struct Meter {
@@ -240,7 +243,7 @@ struct Meter {
     recent: VecDeque<(f64, u64)>,
     way: VecDeque<(f64, f64)>,
     speed: f64,
-    points: Vec<(f32, f32)>,
+    points: VecDeque<(f64, f32)>,
     sampled: f64,
 }
 
@@ -264,7 +267,6 @@ impl Meter {
         if let Some(f) = part {
             if self.way.back().is_some_and(|w| f < w.1) {
                 self.way.clear();
-                self.points.clear();
             }
             self.way.push_back((self.time, f));
             while self.way.len() > 2 && self.time - self.way[1].0 >= 8.0 {
@@ -273,14 +275,10 @@ impl Meter {
         }
         if self.time - self.sampled >= 0.2 && self.speed > 0.0 {
             self.sampled = self.time;
-            // Without an end to go by, the last minute is shown.
-            let x = part.map_or(self.time as f32, |f| f as f32);
-            match self.points.last_mut() {
-                Some(p) if part.is_some() && x - p.0 < 0.004 => p.1 = (p.1 + self.speed as f32) / 2.0,
-                _ => self.points.push((x, self.speed as f32)),
-            }
-            if part.is_none() {
-                self.points.retain(|p| p.0 >= x - 60.0);
+            self.points.push_back((self.time, self.speed as f32));
+            // One more than shows, for the line to come in from the left.
+            while self.points.len() > 2 && self.time - self.points[1].0 >= GRAPH_TIME {
+                self.points.pop_front();
             }
         }
     }
@@ -292,13 +290,10 @@ impl Meter {
         (dt >= 1.5 && df > 0.0).then(|| (1.0 - z.1) / (df / dt))
     }
 
-    fn graph(&self, known: bool) -> Vec<(f32, f32)> {
-        if known {
-            return self.points.clone();
-        }
-        let Some(end) = self.points.last().map(|p| p.0) else { return vec![] };
-        let wide = (end - self.points[0].0).max(10.0);
-        self.points.iter().map(|p| (1.0 - (end - p.0) / wide, p.1)).collect()
+    /// Now is at the right edge, and everything moves left from there.
+    fn graph(&self) -> Vec<(f32, f32)> {
+        let now = self.points.back().map(|_| (1.0, self.speed as f32));
+        self.points.iter().map(|p| (1.0 - ((self.time - p.0) / GRAPH_TIME) as f32, p.1)).chain(now).collect()
     }
 }
 
@@ -439,11 +434,10 @@ fn window(owner: HWND, about: About, ctx: Arc<Ctx>, route: Arc<Mutex<(String, St
             d.set_text(*b, if value.is_empty() && !label.is_empty() { "..." } else { value });
         }
         if let Some(Item::Speed(_, g)) = d.items.borrow_mut().get_mut(graph) {
-            g.points = m.graph(whole.is_some());
+            g.points = m.graph();
             let most = g.points.iter().map(|p| p.1).fold(0.0, f32::max) * 1.15;
             g.top = if g.top == 0.0 { most } else { g.top + (most - g.top) * 0.3 };
             g.label = speed;
-            g.rolls = whole.is_none();
         }
         redraw(d.h);
     }));
@@ -496,19 +490,21 @@ mod tests {
         }
         assert!((m.speed - 1e7).abs() < 2e5, "{}", m.speed);
         assert!((m.left().unwrap() - 10.0).abs() < 0.3, "{:?}", m.left());
-        assert!(m.points.windows(2).all(|p| p[0].0 < p[1].0) && m.points.len() > 30);
+        // Ten of thirty seconds so far, from the right edge.
+        let g = m.graph();
+        assert!(g.windows(2).all(|p| p[0].0 <= p[1].0) && g.len() > 30 && g[0].0 > 0.6 && g.last().unwrap().0 == 1.0, "{g:?}");
         // The next archive starts its own count; the whole goes on.
         m.tick(0.1, 1_000_000, Some(0.505));
         assert_eq!(m.bytes, 101_000_000);
         // A second step starts over, and doesn't guess at once.
         m.tick(0.1, 0, Some(0.0));
         assert_eq!(m.left(), None);
-        assert!(m.graph(true).len() <= 1);
         let mut m = Meter::default();
         for i in 1..=900u64 {
             m.tick(0.1, i * 1000, None);
         }
-        assert!(m.left().is_none() && m.graph(false).iter().all(|p| (0.0..=1.0).contains(&p.0)));
+        let g = m.graph();
+        assert!(m.left().is_none() && g[0].0 <= 0.0 && g[3].0 > 0.0 && g.len() < 170, "{g:?}");
         for (s, t) in [(0.2, "1 s"), (12.0, "15 s"), (58.0, "1 min"), (95.0, "1 min 40 s"), (1500.0, "25 min"), (7300.0, "2 h 5 min")] {
             assert_eq!(time_left(s), t);
         }

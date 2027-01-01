@@ -340,16 +340,14 @@ pub enum Item {
     Picture(Picture, R),
 }
 
-/// Speed over the work done so far, or over time when its end isn't known.
+/// Speed over the last while.
 #[derive(Default)]
 pub struct Graph {
-    /// How far, 0 to 1, and how fast.
+    /// When, from 0 at the left edge to 1 for now, and how fast.
     pub points: Vec<(f32, f32)>,
     /// The speed at the top edge.
     pub top: f32,
     pub label: String,
-    /// Shows the last minute instead of everything.
-    pub rolls: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -421,11 +419,8 @@ unsafe extern "system" fn dialog_proc(h: HWND, m: u32, a: WPARAM, b: LPARAM) -> 
                                 p.fill(r(q.x, (q.y + q.h * n as f32 / 3.0).round(), q.w, 1.0), t.line.mix(t.list, 0.5));
                             }
                             let at = |(x, v): &(f32, f32)| (q.x + q.w * x, q.bottom() - q.h * (v / g.top.max(1.0)).min(1.0));
-                            let mut l: Vec<_> = g.points.iter().map(at).collect();
-                            if let Some(a) = l.first().copied().filter(|_| !g.rolls) {
-                                l.insert(0, (q.x, a.1));
-                            }
-                            p.hill(&l, q.bottom(), t.accent);
+                            let l: Vec<_> = g.points.iter().map(at).collect();
+                            p.clip(q, || p.hill(&l, q.bottom(), t.accent));
                             p.outline(*a, 4.0, t.line);
                             p.text(&g.label, r(a.x + 10.0, a.y + 3.0, a.w - 20.0, 22.0), STRONG, t.text);
                         }
