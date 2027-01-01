@@ -26,7 +26,9 @@ $ErrorActionPreference = 'Stop'
 # A batch file waits for Creel.exe itself.
 "@`"$g`" l All.7z > List.txt`r`n@echo %errorlevel%`r`n@`"$g`" x Damaged.7z -oBad > nul`r`n@echo %errorlevel%" | Set-Content Do.cmd
 $b = [IO.File]::ReadAllBytes("$d\All.7z"); $b[60] = $b[60] -bxor 255; [IO.File]::WriteAllBytes("$d\Damaged.7z", $b)
+$ErrorActionPreference = 'Continue'
 Is 'Exit codes in a batch file' ((cmd /c Do.cmd 2>$null) -join ' ') '0 2'
+$ErrorActionPreference = 'Stop'
 Is 'List in a file' ([bool](Select-String -Quiet 'Numbers.txt' List.txt)) $true
 
 # Started by Windows, without a console.

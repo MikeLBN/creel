@@ -73,6 +73,9 @@ impl fmt::Display for Error {
             Error::NotArchive => f.write_str("This file isn't an archive Creel can open."),
             Error::Unsupported(s) => write!(f, "Not supported: {s}"),
             Error::Corrupt(s) => write!(f, "The data is damaged: {s}"),
+            Error::Io(e) if matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput | io::ErrorKind::UnexpectedEof) && e.raw_os_error().is_none() => {
+                write!(f, "The data is damaged: {e}")
+            }
             Error::Io(e) => write!(f, "{e}"),
             Error::Other(s) => f.write_str(s),
         }
