@@ -563,8 +563,8 @@ pub fn settings(app: &'static App) {
     let (w, h) = (500.0, 426.0);
     let d = Dialog::new(app.h, "Settings", (w, h), false);
     d.text("Settings", r(20.0, 16.0, w - 40.0, 28.0), TITLE, Tone::Normal);
-    const MODES: [&str; 3] = ["Same as Windows", "Light", "Dark"];
-    let mode = Rc::new(Cell::new(app.settings.borrow().num("theme", 0).clamp(0, 2) as usize));
+    const MODES: [&str; 7] = ["Same as Windows", "Light", "Dark", "Darkest gray", "Dark gray", "Medium gray", "Light gray"];
+    let mode = Rc::new(Cell::new(app.settings.borrow().num("theme", 0).clamp(0, 6) as usize));
     d.text("Colors", r(20.0, 58.0, 200.0, 32.0), BODY, Tone::Normal);
     let m = d.button(10, MODES[mode.get()], None, Kind::Drop, r(w - 210.0, 58.0, 190.0, 32.0));
     let get = |k: &str, def| app.settings.borrow().on(k, def);
@@ -591,6 +591,9 @@ pub fn settings(app: &'static App) {
         if id == 10 && let Some(n) = pick(m, &MODES, mode2.get()) {
             mode2.set(n);
             set_text(m, MODES[n]);
+            app.try_theme(n);
+            super::theme::frame(d.h);
+            paint_now(d.h);
         }
         if id == IDCANCEL.0 {
             d.close(id);
@@ -634,8 +637,11 @@ pub fn settings(app: &'static App) {
         static HAD: Cell<bool> = const { Cell::new(false) };
     }
     HAD.set(shell::open_with_installed());
+    let was = mode.get();
     if d.run(m) == IDOK.0 {
         app.settings_changed();
+    } else if mode.get() != was {
+        app.try_theme(was);
     }
 }
 

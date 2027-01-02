@@ -22,7 +22,7 @@ Get `Creel.exe` from the [latest release](https://github.com/MikeLBN/creel/relea
 - Tests archives and shows checksums
 - Optional entries in Explorer's right-click menu, in the menu after dragging with the right button, and under "Open with"
 - Command line switches in 7-Zip's style, without ever opening a console window. For terminals and scripts there is `creelc.exe`, which goes next to `Creel.exe`. [All of them](https://github.com/MikeLBN/creel/wiki/Command-line)
-- Light and dark, following Windows
+- Light and dark, following Windows, and four neutral grays
 - Updates itself from this page
 
 Settings are kept in `Creel.ini` next to the program. The registry is only touched when you turn on the right-click menu or "Open with" in Settings, and turning them off removes everything again. The menu after dragging needs `CreelMenu.dll`, which Creel puts next to itself and takes away with the same switch.

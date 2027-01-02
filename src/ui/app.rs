@@ -476,9 +476,15 @@ pub fn create(settings: Settings, visible: bool) -> &'static App {
 }
 
 fn mode(s: &Settings) -> theme::Mode {
-    match s.num("theme", 0) {
+    mode_of(s.num("theme", 0))
+}
+
+/// By the number kept in the settings.
+fn mode_of(n: i64) -> theme::Mode {
+    match n {
         1 => theme::Mode::Light,
         2 => theme::Mode::Dark,
+        3..=6 => theme::Mode::Gray(n as usize - 3),
         _ => theme::Mode::System,
     }
 }
@@ -2212,6 +2218,12 @@ impl App {
         unsafe {
             let _ = RedrawWindow(Some(self.h), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE);
         }
+    }
+
+    /// Shows colors before they are saved.
+    pub fn try_theme(&'static self, n: usize) {
+        theme::refresh(mode_of(n as i64));
+        self.apply_theme();
     }
 
     pub fn settings_changed(&'static self) {

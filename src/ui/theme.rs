@@ -1,4 +1,4 @@
-//! Colors for light and dark, following the Windows setting, and the calls
+//! Colors: light and dark, following the Windows setting, four grays, and the calls
 //! that make native controls and menus go dark.
 
 use super::win::*;
@@ -56,6 +56,8 @@ pub enum Mode {
     System,
     Light,
     Dark,
+    /// Neutral gray, from 0, the darkest, to 3.
+    Gray(usize),
 }
 
 fn light(accent: Color) -> Theme {
@@ -104,6 +106,44 @@ fn dark(accent: Color) -> Theme {
     }
 }
 
+/// Four grays like those of photo editors. Nothing in the darker ones is
+/// bright, and the text on the middle ones is strong enough to read.
+fn gray(level: usize, accent: Color) -> Theme {
+    let c = |n: u32| Color(n << 16 | n << 8 | n);
+    // frame, surface, list, field, line, edge, text, dim, faint, hover, press
+    let g = [
+        [0x22, 0x32, 0x29, 0x3C, 0x3E, 0x52, 0xD6, 0xA6, 0x80, 0x3E, 0x48],
+        [0x3A, 0x53, 0x48, 0x5E, 0x60, 0x74, 0xEA, 0xC6, 0xA0, 0x60, 0x6B],
+        [0x98, 0xB8, 0xC6, 0xCE, 0xA8, 0x90, 0x14, 0x36, 0x5A, 0xAC, 0xA0],
+        [0xD2, 0xF0, 0xFA, 0xFC, 0xDC, 0xC6, 0x1C, 0x58, 0x86, 0xE4, 0xD8],
+    ][level]
+        .map(c);
+    let dark = level < 2;
+    Theme {
+        dark,
+        frame: g[0],
+        surface: g[1],
+        list: g[2],
+        field: g[3],
+        line: g[4],
+        edge: g[5],
+        text: g[6],
+        dim: g[7],
+        faint: g[8],
+        hover: g[9],
+        press: g[10],
+        select: g[2].mix(accent, if level == 3 { 0.18 } else { 0.32 }),
+        accent,
+        on_accent: if dark { Color(0x101010) } else { Color(0xFFFFFF) },
+        good: Color([0x6CB860, 0x9BE08F, 0x0B4F0B, 0x0F6E0F][level]),
+        bad: Color([0xE88A92, 0xFFBCC2, 0x8A1409, 0xB8281A][level]),
+        warn: Color([0xD8C040, 0xF6E27A, 0x573300, 0x8A5200][level]),
+    }
+}
+
+/// How bright the accent may be at the least, or at the most, to show well.
+const ACCENT: [u32; 4] = [140, 180, 70, 115];
+
 thread_local! {
     static CURRENT: Cell<Theme> = Cell::new(light(Color(0x005FB8)));
 }
@@ -124,6 +164,7 @@ pub fn refresh(mode: Mode) -> bool {
     let is_dark = match mode {
         Mode::Dark => true,
         Mode::Light => false,
+        Mode::Gray(n) => n < 2,
         Mode::System => {
             read_dword(w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), w!("AppsUseLightTheme")) == Some(0)
         }
@@ -132,18 +173,25 @@ pub fn refresh(mode: Mode) -> bool {
     let c = read_dword(w!(r"Software\Microsoft\Windows\DWM"), w!("AccentColor")).unwrap_or(0xFFB85F00);
     let accent = Color((c & 0xff) << 16 | c & 0xff00 | c >> 16 & 0xff);
     let lum = |c: Color| ((c.0 >> 16 & 255) * 299 + (c.0 >> 8 & 255) * 587 + (c.0 & 255) * 114) / 1000;
-    let t = if is_dark {
-        let mut a = accent;
-        while lum(a) < 150 {
+    let limit = match mode {
+        Mode::Gray(n) => ACCENT[n],
+        _ if is_dark => 150,
+        _ => 125,
+    };
+    let mut a = accent;
+    if is_dark {
+        while lum(a) < limit {
             a = a.mix(Color(0xFFFFFF), 0.12);
         }
-        dark(a)
     } else {
-        let mut a = accent;
-        while lum(a) > 125 {
+        while lum(a) > limit {
             a = a.mix(Color(0), 0.12);
         }
-        light(a)
+    }
+    let t = match mode {
+        Mode::Gray(n) => gray(n, a),
+        _ if is_dark => dark(a),
+        _ => light(a),
     };
     let changed = CURRENT.with(|c| c.replace(t)) != t;
     app_mode(is_dark);
