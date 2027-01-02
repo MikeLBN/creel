@@ -1,0 +1,33 @@
+name: Try
+
+on:
+  push:
+    branches: [try]
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      CREEL_VERSION: 1.0.0
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - shell: pwsh
+        run: |
+          cargo build --release --locked -p creel-menu
+          $env:CREEL_MENU = "$PWD/target/release/CreelMenu.dll"
+          cargo build --release --locked
+      - shell: powershell
+        if: always()
+        timeout-minutes: 4
+        run: ./tools/gray.ps1
+      - shell: powershell
+        if: always()
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          $s = New-Object Drawing.Bitmap 1024, 768; [Drawing.Graphics]::FromImage($s).CopyFromScreen(0, 0, 0, 0, $s.Size); $s.Save("$PWD\end.png")
+          $b = [Convert]::ToBase64String([IO.File]::ReadAllBytes("$PWD\end.png")); for ($i = 0; $i -lt $b.Length; $i += 8000) { "PART end " + $b.Substring($i, [Math]::Min(8000, $b.Length - $i)) }
